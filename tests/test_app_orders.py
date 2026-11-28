@@ -75,12 +75,18 @@ class LocalOrderLoadingTests(unittest.TestCase):
         selected_day = date(2026, 11, 27)
         store = Mock()
         store.list_orders.return_value = [{"id": 1, "order_no": "ORD-000001"}]
+        store.get_order_counts.return_value = {"total": 1, "delivered": 0}
         store.list_couriers.return_value = []
         app = App.__new__(App)
         app.order_store = store
         app.selected_date = selected_day
         app.orders = []
         app.couriers = []
+        app.order_search_entry = Mock()
+        app.order_search_entry.get.return_value = ""
+        app.total_orders_count_label = Mock()
+        app.delivered_orders_count_label = Mock()
+        app._orders_table_needs_render = True
 
         with (
             patch.object(App, "_show_orders_state"),
@@ -90,9 +96,142 @@ class LocalOrderLoadingTests(unittest.TestCase):
             App.load_orders(app)
 
         store.list_orders.assert_called_once_with(selected_day)
+        store.get_order_counts.assert_called_once_with(selected_day)
         store.list_couriers.assert_called_once_with(include_archived=True)
-        self.assertEqual(app.orders, [{"id": 1, "order_no": "ORD-000001"}])
+        app.total_orders_count_label.configure.assert_called_once_with(
+            text="Всего: 1"
+        )
+        app.delivered_orders_count_label.configure.assert_called_once_with(
+            text="Доставлено: 0"
+        )
         self.assertEqual(len(render.call_args.args[-1]), 1)
+
+    def test_refresh_skips_table_rebuild_when_order_data_is_unchanged(self):
+        orders = [{"id": 1, "order_no": "ORD-000001"}]
+        couriers = [{"id": 1, "name": "Курьер"}]
+        store = Mock()
+        store.list_orders.return_value = orders
+        store.get_order_counts.return_value = {"total": 1, "delivered": 0}
+        store.list_couriers.return_value = couriers
+        app = App.__new__(App)
+        app.order_store = store
+        app.database_error = None
+        app.selected_date = date(2026, 11, 27)
+        app.orders = orders.copy()
+        app.couriers = couriers.copy()
+        app._orders_table_needs_render = False
+        app.total_orders_count_label = Mock()
+        app.delivered_orders_count_label = Mock()
+        app._set_database_status = Mock()
+
+        with (
+            patch.object(App, "_render_orders_table") as render,
+            patch.object(App, "_show_orders_state") as show_state,
+        ):
+            App.load_orders(app)
+
+        render.assert_not_called()
+        show_state.assert_not_called()
+        self.assertEqual(app.orders, [{"id": 1, "order_no": "ORD-000001"}])
+
+    def test_trackpad_scroll_event_moves_the_hovered_scrollable_frame(self):
+        scrollable = Mock()
+        scrollable._check_if_valid_scroll.return_value = True
+        scrollable._parent_canvas.yview.return_value = (0.0, 0.5)
+        app = App.__new__(App)
+        app._scrollable_frames = [scrollable]
+        event = Mock()
+        event.delta = 2
+        event.num = 0
+
+        with patch("app.sys.platform", "darwin"):
+            result = App._scroll_scrollable_frame(app, event)
+
+        self.assertEqual(result, "break")
+        scrollable._parent_canvas.yview_scroll.assert_called_once_with(-2, "units")
+
+    def test_trackpad_scroll_targets_the_scrollable_frame_containing_event_widget(self):
+        hidden_scrollable = Mock()
+        hovered_scrollable = Mock()
+        hidden_scrollable._check_if_valid_scroll.return_value = False
+        hovered_scrollable._check_if_valid_scroll.return_value = True
+        app = App.__new__(App)
+        app._scrollable_frames = [hidden_scrollable, hovered_scrollable]
+        event = Mock()
+
+        self.assertIs(
+            App._scrollable_frame_at_event(app, event),
+            hovered_scrollable,
+        )
+        hovered_scrollable._check_if_valid_scroll.assert_called_once_with(
+            event.widget
+        )
+
+    def test_deleting_order_requires_confirmation_and_refreshes_list(self):
+        store = Mock()
+        app = App.__new__(App)
+        app.order_store = store
+        app.database_error = None
+        app._close_side_panel = Mock()
+        app.load_orders = Mock()
+
+        with patch("app.messagebox.askyesno", return_value=True) as confirm:
+            App._delete_order_permanently(app, 12, "ORD-000012")
+
+        confirm.assert_called_once()
+        store.delete_order.assert_called_once_with(12)
+        app._close_side_panel.assert_called_once_with()
+        app.load_orders.assert_called_once_with()
+
+    def test_cancelled_order_deletion_does_not_change_data(self):
+        store = Mock()
+        app = App.__new__(App)
+        app.order_store = store
+        app.database_error = None
+        app._close_side_panel = Mock()
+        app.load_orders = Mock()
+
+        with patch("app.messagebox.askyesno", return_value=False):
+            App._delete_order_permanently(app, 12, "ORD-000012")
+
+        store.delete_order.assert_not_called()
+        app._close_side_panel.assert_not_called()
+        app.load_orders.assert_not_called()
+
+    def test_assignment_notification_is_sent_in_a_background_thread(self):
+        app = App.__new__(App)
+        app.telegram_bot = Mock()
+        app.telegram_bot.send_order_assignment.return_value = True
+
+        with patch("app.threading.Thread") as thread:
+            App._notify_courier_order_assignment(app, 42)
+
+        thread.assert_called_once()
+        self.assertTrue(thread.call_args.kwargs["daemon"])
+        thread.call_args.kwargs["target"]()
+        app.telegram_bot.send_order_assignment.assert_called_once_with(42)
+
+    def test_selecting_courier_from_orders_table_sends_assignment(self):
+        app = App.__new__(App)
+        app.order_store = Mock()
+        app.order_store.update_order_assignment.return_value = True
+        app.database_error = None
+        app.load_orders = Mock()
+        app._notify_courier_order_assignment = Mock()
+
+        App._assign_order_courier(
+            app,
+            {"id": 42, "zone_id": 7},
+            "+7 911 111-11-11",
+        )
+
+        app.order_store.update_order_assignment.assert_called_once_with(
+            42,
+            "+7 911 111-11-11",
+            7,
+        )
+        app._notify_courier_order_assignment.assert_called_once_with(42)
+        app.load_orders.assert_called_once_with()
 
     def test_database_indicator_distinguishes_connected_and_disconnected_states(self):
         app = App.__new__(App)

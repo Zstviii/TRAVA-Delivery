@@ -50,6 +50,46 @@ class OrderStoreTests(unittest.TestCase):
             "ORD-000002",
         )
 
+    def test_order_counts_include_delivered_orders_for_selected_date(self):
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(code, 12345, 67890, "courier")
+        self.create_order()
+        delivered_order_id = self.create_order(recipient="Доставлен")
+        self.create_order(order_date=date(2026, 11, 28))
+        self.store.assign_courier(delivered_order_id, "+7 911 111-11-11")
+        self.store.set_courier_order_status(
+            delivered_order_id,
+            12345,
+            67890,
+            "Доставляется",
+        )
+        self.store.set_courier_order_status(
+            delivered_order_id,
+            12345,
+            67890,
+            "Доставлен",
+        )
+
+        self.assertEqual(
+            self.store.get_order_counts(date(2026, 11, 27)),
+            {"total": 2, "delivered": 1},
+        )
+        self.assertEqual(
+            self.store.get_order_counts(date(2026, 11, 28)),
+            {"total": 1, "delivered": 0},
+        )
+
+    def test_delete_order_removes_existing_order_and_rejects_missing_id(self):
+        order_id = self.create_order()
+
+        self.store.delete_order(order_id)
+
+        self.assertIsNone(self.store.get_order(order_id))
+        self.assertEqual(self.store.list_orders(date(2026, 11, 27)), [])
+        with self.assertRaisesRegex(LookupError, "не найден"):
+            self.store.delete_order(order_id)
+
     def test_delivery_time_range_is_saved_and_validated(self):
         order_id = self.create_order(
             delivery_time="10:00",
@@ -106,8 +146,9 @@ class OrderStoreTests(unittest.TestCase):
             "zone_id": zone["id"],
         }
 
-        self.store.update_order(order_id, **updated_fields)
+        courier_changed = self.store.update_order(order_id, **updated_fields)
 
+        self.assertTrue(courier_changed)
         saved = self.store.get_order(order_id)
         self.assertEqual(saved["recipient"], "Мария")
         self.assertEqual(saved["phone"], "+7 900 111-22-33")
@@ -125,6 +166,7 @@ class OrderStoreTests(unittest.TestCase):
         self.assertEqual(saved["zone_detection_status"], "manual")
         self.assertIsNone(saved["latitude"])
         self.assertIsNone(saved["longitude"])
+        self.assertFalse(self.store.update_order(order_id, **updated_fields))
 
         with self.assertRaisesRegex(ValueError, "раньше"):
             self.store.update_order(
@@ -142,8 +184,13 @@ class OrderStoreTests(unittest.TestCase):
     def test_order_fields_persist_and_courier_assignment_updates_phone(self):
         order_id = self.create_order()
         self.store.add_courier("Курьер", "+7 911 111-11-11")
-        self.store.assign_courier(order_id, "+7 911 111-11-11")
-
+        self.assertTrue(
+            self.store.update_order_assignment(
+                order_id,
+                "+7 911 111-11-11",
+                None,
+            )
+        )
         saved = self.store.list_orders(date(2026, 11, 27))[0]
         self.assertEqual(saved["floor"], "3")
         self.assertEqual(saved["apartment"], "12")
@@ -152,7 +199,9 @@ class OrderStoreTests(unittest.TestCase):
         self.assertEqual(saved["courier_phone"], "+7 911 111-11-11")
         self.assertEqual(saved["status"], "Взят курьером")
 
-        self.store.assign_courier(order_id, None)
+        self.assertTrue(
+            self.store.update_order_assignment(order_id, None, None)
+        )
         unassigned = self.store.list_orders(date(2026, 11, 27))[0]
         self.assertIsNone(unassigned["courier_phone"])
         self.assertEqual(unassigned["status"], "Новый")

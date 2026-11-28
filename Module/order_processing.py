@@ -98,3 +98,42 @@ def prepare_orders(orders: Iterable[object]) -> list[OrderTableRow]:
     ]
     visible_orders.sort(key=_order_sort_key)
     return [_prepare_row(order) for order in visible_orders]
+
+
+def filter_orders(orders: Iterable[object], query: str) -> list[object]:
+    searchable_orders = [
+        order
+        for order in orders
+        if isinstance(order, Mapping)
+    ]
+    normalized_query = query.strip().casefold()
+    if not normalized_query:
+        return searchable_orders
+
+    query_digits = "".join(character for character in normalized_query if character.isdigit())
+    matching_orders = []
+    for order in searchable_orders:
+        fields = (
+            "order_no",
+            "recipient",
+            "phone",
+            "street_address",
+            "courier_name",
+        )
+        values = [
+            str(order.get(field) or "")
+            for field in fields
+        ]
+        if normalized_query in " ".join(values).casefold():
+            matching_orders.append(order)
+            continue
+
+        phone_digits = "".join(
+            character
+            for character in str(order.get("phone") or "")
+            if character.isdigit()
+        )
+        if query_digits and query_digits in phone_digits:
+            matching_orders.append(order)
+
+    return matching_orders

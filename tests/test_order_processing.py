@@ -4,6 +4,7 @@ from Module.order_processing import (
     ADDRESS_PREFIX,
     EMPTY_VALUE,
     ORDER_COLUMN_HEADERS,
+    filter_orders,
     format_address,
     prepare_orders,
 )
@@ -117,6 +118,33 @@ class PrepareOrdersTests(unittest.TestCase):
                 "Курьер",
             ),
         )
+
+    def test_filter_orders_searches_all_requested_fields_case_insensitively(self):
+        orders = [
+            {
+                "order_no": "ORD-000123",
+                "recipient": "Мария Иванова",
+                "phone": "+7 (900) 123-45-67",
+                "street_address": "Ленина, 10",
+                "courier_name": "Алексей",
+            }
+        ]
+
+        for query in (
+            "ord-000123",
+            "мария",
+            "900123",
+            "ЛЕНИНА",
+            "алек",
+        ):
+            with self.subTest(query=query):
+                self.assertEqual(filter_orders(orders, query), orders)
+
+    def test_filter_orders_returns_all_for_empty_query_and_empty_for_no_match(self):
+        orders = [{"order_no": "ORD-000123", "phone": "+7 900 123-45-67"}]
+
+        self.assertEqual(filter_orders(orders, "  "), orders)
+        self.assertEqual(filter_orders(orders, "несуществующий заказ"), [])
 
 
 if __name__ == "__main__":

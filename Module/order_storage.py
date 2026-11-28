@@ -275,11 +275,72 @@ class OrderStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_order_counts(self, order_date: date | str) -> dict[str, int]:
+        requested_date = (
+            order_date.isoformat() if isinstance(order_date, date) else order_date
+        )
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS total,
+                       COUNT(
+                           CASE
+                               WHEN status IN (
+                                   'delivered', 'Delivered', 'DELIVERED',
+                                   'доставлен', 'Доставлен', 'ДОСТАВЛЕН',
+                                   'доставлено', 'Доставлено', 'ДОСТАВЛЕНО'
+                               )
+                               THEN 1
+                           END
+                       ) AS delivered
+                FROM orders
+                WHERE order_date = ?
+                """,
+                (requested_date,),
+            ).fetchone()
+        return {
+            "total": int(row["total"]),
+            "delivered": int(row["delivered"]),
+        }
+
+    def list_unassigned_orders(
+        self,
+        today: date | None = None,
+    ) -> list[dict[str, object]]:
+        requested_date = (today or date.today()).isoformat()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT o.id, o.order_no, o.recipient, o.phone, o.street_address,
+                       o.floor, o.apartment, o.intercom, o.order_date,
+                       o.delivery_time, o.delivery_time_end, o.comment,
+                       o.status, o.zone_id, o.latitude, o.longitude,
+                       z.name AS zone_name
+                FROM orders AS o
+                LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
+                WHERE o.courier_id IS NULL
+                  AND o.order_date >= ?
+                  AND o.status NOT IN (
+                      'delivered', 'Delivered', 'DELIVERED',
+                      'доставлен', 'Доставлен', 'ДОСТАВЛЕН',
+                      'доставлено', 'Доставлено', 'ДОСТАВЛЕНО',
+                      'cancelled', 'Cancelled', 'CANCELLED',
+                      'canceled', 'Canceled', 'CANCELED',
+                      'отменен', 'Отменен', 'ОТМЕНЕН',
+                      'отменён', 'Отменён', 'ОТМЕНЁН'
+                  )
+                ORDER BY o.order_date, o.delivery_time, o.id
+                """,
+                (requested_date,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_order(self, order_id: int) -> dict[str, object] | None:
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT o.*, c.name AS courier_name, c.phone AS courier_phone,
+                       c.telegram_chat_id AS courier_telegram_chat_id,
                        z.name AS zone_name
                 FROM orders AS o
                 LEFT JOIN couriers AS c ON c.id = o.courier_id
@@ -289,6 +350,23 @@ class OrderStore:
                 (order_id,),
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def delete_order(self, order_id: int) -> None:
+        if (
+            isinstance(order_id, bool)
+            or not isinstance(order_id, int)
+            or order_id <= 0
+        ):
+            raise ValueError("Некорректный заказ.")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "DELETE FROM orders WHERE id = ?",
+                (order_id,),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError("Заказ не найден.")
 
     def update_order(
         self,
@@ -306,7 +384,7 @@ class OrderStore:
         comment: str,
         courier_phone: str | None,
         zone_id: int | None,
-    ) -> None:
+    ) -> bool:
         recipient = recipient.strip()
         phone = phone.strip()
         street_address = street_address.strip()
@@ -439,6 +517,7 @@ class OrderStore:
                     order_id,
                 ),
             )
+        return courier_changed
 
     def list_delivery_zones(self) -> list[dict[str, object]]:
         with self._connection() as connection:
@@ -953,7 +1032,8 @@ class OrderStore:
                 SELECT o.id, o.order_no, o.recipient, o.phone, o.street_address,
                        o.floor, o.apartment, o.intercom, o.order_date,
                        o.delivery_time, o.delivery_time_end, o.comment,
-                       o.status, z.name AS zone_name
+                       o.status, o.latitude, o.longitude,
+                       z.name AS zone_name
                 FROM orders AS o
                 JOIN couriers AS c ON c.id = o.courier_id
                 LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
@@ -1019,7 +1099,7 @@ class OrderStore:
         order_id: int,
         courier_phone: str | None,
         zone_id: int | None,
-    ) -> None:
+    ) -> bool:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             order = connection.execute(
@@ -1058,7 +1138,7 @@ class OrderStore:
             if order["status"] == "Доставлен" and courier_changed:
                 raise ValueError("Нельзя изменить курьера у доставленного заказа.")
             if not courier_changed and not zone_changed:
-                return
+                return False
 
             status = order["status"]
             if courier_changed:
@@ -1083,6 +1163,72 @@ class OrderStore:
                     order_id,
                 ),
             )
+        return courier_changed
+
+    def assign_unassigned_order(self, order_id: int, courier_id: int) -> bool:
+        if (
+            isinstance(order_id, bool)
+            or not isinstance(order_id, int)
+            or order_id <= 0
+            or isinstance(courier_id, bool)
+            or not isinstance(courier_id, int)
+            or courier_id <= 0
+        ):
+            raise ValueError("Некорректный заказ или курьер.")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            order = connection.execute(
+                "SELECT courier_id, status FROM orders WHERE id = ?",
+                (order_id,),
+            ).fetchone()
+            if order is None:
+                raise LookupError("Заказ не найден.")
+            if order["courier_id"] is not None:
+                return False
+            if order["status"] in {
+                "delivered",
+                "Delivered",
+                "DELIVERED",
+                "доставлен",
+                "Доставлен",
+                "ДОСТАВЛЕН",
+                "доставлено",
+                "Доставлено",
+                "ДОСТАВЛЕНО",
+                "cancelled",
+                "Cancelled",
+                "CANCELLED",
+                "canceled",
+                "Canceled",
+                "CANCELED",
+                "отменен",
+                "Отменен",
+                "ОТМЕНЕН",
+                "отменён",
+                "Отменён",
+                "ОТМЕНЁН",
+            }:
+                return False
+
+            courier = connection.execute(
+                "SELECT is_active FROM couriers WHERE id = ?",
+                (courier_id,),
+            ).fetchone()
+            if courier is None:
+                raise ValueError("Курьер не найден.")
+            if not courier["is_active"]:
+                raise ValueError("Нельзя назначить курьера из архива.")
+
+            connection.execute(
+                """
+                UPDATE orders
+                SET courier_id = ?, status = 'Взят курьером'
+                WHERE id = ? AND courier_id IS NULL
+                """,
+                (courier_id, order_id),
+            )
+        return True
 
     def set_order_zone(self, order_id: int, zone_id: int | None) -> None:
         with self._connection() as connection:

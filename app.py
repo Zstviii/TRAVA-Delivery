@@ -1,6 +1,8 @@
 import calendar
+import logging
 import os
 import sqlite3
+import sys
 import threading
 import webbrowser
 from datetime import date, datetime
@@ -9,16 +11,23 @@ from functools import partial
 from tkinter import messagebox
 
 import customtkinter as ctk
+import requests
 
 from Module.address_lookup import resolve_delivery_address
 from Module.order_processing import (
     ADDRESS_PREFIX,
     ORDER_COLUMN_HEADERS,
     OrderTableRow,
+    filter_orders,
     prepare_orders,
 )
+from Module.navigation_links import build_navigation_links
 from Module.order_storage import OrderStore
-from Module.telegram_bot import TelegramBot
+from Module.telegram_bot import (
+    TelegramAPIError,
+    TelegramBot,
+    TelegramConflictError,
+)
 from Module.zone_map import ZoneMapServer
 
 # ==============================
@@ -79,12 +88,18 @@ class App(ctk.CTk):
         # Данные заказов и курьеров хранятся локально в SQLite.
         self.orders = []
         self.couriers = []
+        self._orders_table_needs_render = True
+        self._order_row_widgets = {}
         self.selected_date = date.today()
         self._calendar_popup = None
         self._calendar_month = self.selected_date.replace(day=1)
         self._side_panel = None
         self._side_panel_width = 0
+        self._scrollable_frames = []
         self.bind("<Configure>", self._resize_side_panel, add="+")
+        self.bind_all("<MouseWheel>", self._scroll_scrollable_frame, add="+")
+        self.bind_all("<Button-4>", self._scroll_scrollable_frame, add="+")
+        self.bind_all("<Button-5>", self._scroll_scrollable_frame, add="+")
         self.telegram_stop_event = threading.Event()
         self.telegram_bot = None
         self.telegram_thread = None
@@ -316,7 +331,7 @@ class App(ctk.CTk):
 
         # Выбор даты
         date_controls = ctk.CTkFrame(page, fg_color="transparent")
-        date_controls.pack(anchor="w", pady=(16, 0))
+        date_controls.pack(fill="x", pady=(16, 0))
 
         ctk.CTkLabel(
             date_controls,
@@ -326,7 +341,7 @@ class App(ctk.CTk):
         ).pack(anchor="w", pady=(0, 6))
 
         date_actions = ctk.CTkFrame(date_controls, fg_color="transparent")
-        date_actions.pack(anchor="w")
+        date_actions.pack(fill="x")
 
         self.date_picker_button = ctk.CTkButton(
             date_actions,
@@ -373,6 +388,60 @@ class App(ctk.CTk):
         )
         self.refresh_orders_button.pack(side="left", padx=(8, 0))
 
+        order_counts = ctk.CTkFrame(date_actions, fg_color="transparent")
+        order_counts.pack(side="right")
+        total_count_card = ctk.CTkFrame(
+            order_counts,
+            fg_color="#EEF3EE",
+            corner_radius=10,
+        )
+        total_count_card.pack(side="left", padx=(0, 8))
+        self.total_orders_count_label = ctk.CTkLabel(
+            total_count_card,
+            text="Всего: —",
+            font=ctk.CTkFont(family="Arial", size=14, weight="bold"),
+            text_color=TEXT_COLOR,
+        )
+        self.total_orders_count_label.pack(padx=16, pady=12)
+
+        delivered_count_card = ctk.CTkFrame(
+            order_counts,
+            fg_color="#E7F2E9",
+            corner_radius=10,
+        )
+        delivered_count_card.pack(side="left")
+        self.delivered_orders_count_label = ctk.CTkLabel(
+            delivered_count_card,
+            text="Доставлено: —",
+            font=ctk.CTkFont(family="Arial", size=14, weight="bold"),
+            text_color=PRIMARY_COLOR,
+        )
+        self.delivered_orders_count_label.pack(padx=16, pady=12)
+
+        search_controls = ctk.CTkFrame(page, fg_color="transparent")
+        search_controls.pack(fill="x", pady=(12, 0))
+        self.order_search_entry = ctk.CTkEntry(
+            search_controls,
+            height=38,
+            placeholder_text=(
+                "Поиск по номеру заказа, получателю, телефону, адресу или курьеру"
+            ),
+        )
+        self.order_search_entry.pack(side="left", fill="x", expand=True)
+        self.order_search_entry.bind("<KeyRelease>", self._search_orders)
+        ctk.CTkButton(
+            search_controls,
+            text="Очистить",
+            width=100,
+            height=38,
+            corner_radius=10,
+            fg_color="#E8ECE8",
+            hover_color="#DCE3DC",
+            text_color=TEXT_COLOR,
+            font=ctk.CTkFont(family="Arial", size=13),
+            command=self._clear_order_search,
+        ).pack(side="left", padx=(8, 0))
+
         # Основной блок таблицы заказов
         table = ctk.CTkFrame(
             page,
@@ -381,7 +450,7 @@ class App(ctk.CTk):
             border_width=1,
             border_color=BORDER_COLOR,
         )
-        table.pack(fill="both", expand=True, pady=(30, 0))
+        table.pack(fill="both", expand=True, pady=(16, 0))
 
         header = ctk.CTkFrame(
             table,
@@ -415,7 +484,7 @@ class App(ctk.CTk):
         self.orders_table_body = ctk.CTkFrame(table, fg_color=SURFACE_COLOR)
         self.orders_table_body.pack(fill="both", expand=True, padx=(10, 6), pady=(0, 8))
 
-        self.orders_scrollable_frame = ctk.CTkScrollableFrame(
+        self.orders_scrollable_frame = self._create_scrollable_frame(
             self.orders_table_body,
             fg_color=SURFACE_COLOR,
             corner_radius=10,
@@ -608,7 +677,7 @@ class App(ctk.CTk):
     def _open_order_form(self):
         form_panel = self._open_side_panel("Создать заказ", 540)
 
-        form = ctk.CTkScrollableFrame(
+        form = self._create_scrollable_frame(
             form_panel,
             fg_color=BACKGROUND_COLOR,
             corner_radius=10,
@@ -895,7 +964,7 @@ class App(ctk.CTk):
             ).grid(row=0, column=column, sticky="ew", padx=10, pady=10)
 
         self.courier_column_weights = courier_column_weights
-        self.couriers_frame = ctk.CTkScrollableFrame(
+        self.couriers_frame = self._create_scrollable_frame(
             page,
             fg_color=SURFACE_COLOR,
             corner_radius=14,
@@ -980,7 +1049,7 @@ class App(ctk.CTk):
                 anchor="w",
             ).grid(row=0, column=column, sticky="ew", padx=10, pady=10)
 
-        self.zone_assignments_frame = ctk.CTkScrollableFrame(
+        self.zone_assignments_frame = self._create_scrollable_frame(
             page,
             fg_color=SURFACE_COLOR,
             corner_radius=14,
@@ -1110,7 +1179,7 @@ class App(ctk.CTk):
             ).pack(anchor="w", pady=12)
             return
 
-        courier_frame = ctk.CTkScrollableFrame(
+        courier_frame = self._create_scrollable_frame(
             panel,
             fg_color=BACKGROUND_COLOR,
             corner_radius=10,
@@ -1207,12 +1276,60 @@ class App(ctk.CTk):
     # ЗАГРУЗКА ЗАКАЗОВ
     # ==============================
 
+    def _create_scrollable_frame(self, *args, **kwargs):
+        frame = ctk.CTkScrollableFrame(*args, **kwargs)
+        self._scrollable_frames.append(frame)
+        frame.bind(
+            "<Destroy>",
+            lambda event, scrollable=frame: self._discard_scrollable_frame(
+                event,
+                scrollable,
+            ),
+            add="+",
+        )
+        return frame
+
+    def _discard_scrollable_frame(self, event, frame):
+        if event.widget is frame and frame in self._scrollable_frames:
+            self._scrollable_frames.remove(frame)
+
+    def _scrollable_frame_at_event(self, event):
+        for frame in reversed(self._scrollable_frames):
+            if frame._check_if_valid_scroll(event.widget):
+                return frame
+        return None
+
+    def _scroll_scrollable_frame(self, event):
+        frame = self._scrollable_frame_at_event(event)
+        if frame is None:
+            return
+
+        if sys.platform == "darwin":
+            steps = -getattr(event, "delta", 0)
+        elif sys.platform.startswith("win"):
+            steps = -int(getattr(event, "delta", 0) / 6)
+        else:
+            button = getattr(event, "num", 0)
+            if button not in (4, 5):
+                return
+            steps = -1 if button == 4 else 1
+
+        if not steps:
+            return
+
+        canvas = frame._parent_canvas
+        if canvas.yview() != (0.0, 1.0):
+            canvas.yview_scroll(steps, "units")
+        return "break"
+
     def load_orders(self, selected_day=None):
         if selected_day is None:
             selected_day = self.selected_date
 
-        self._show_orders_state("Загрузка заказов...")
+        if not self.orders or self._orders_table_needs_render:
+            self._show_orders_state("Загрузка заказов...")
         if self.order_store is None:
+            self._update_order_counts(None, None)
             error = self.database_error or RuntimeError("База данных недоступна.")
             self._set_database_status(error)
             self._show_orders_state(
@@ -1222,10 +1339,12 @@ class App(ctk.CTk):
             return
 
         try:
-            self.orders = self.order_store.list_orders(selected_day)
-            self.couriers = self.order_store.list_couriers(include_archived=True)
+            orders = self.order_store.list_orders(selected_day)
+            order_counts = self.order_store.get_order_counts(selected_day)
+            couriers = self.order_store.list_couriers(include_archived=True)
         except (OSError, sqlite3.Error) as error:
             self.database_error = error
+            self._update_order_counts(None, None)
             self._set_database_status(error)
             self._show_orders_state(
                 f"Не удалось загрузить заказы из базы данных:\n{error}",
@@ -1233,17 +1352,48 @@ class App(ctk.CTk):
             )
             return
 
+        should_render = (
+            orders != self.orders
+            or couriers != self.couriers
+            or self._orders_table_needs_render
+        )
+        self.orders = orders
+        self.couriers = couriers
         self.database_error = None
+        self._update_order_counts(
+            order_counts["total"],
+            order_counts["delivered"],
+        )
         self._set_database_status()
-        self._render_orders_table(prepare_orders(self.orders))
+        if should_render:
+            self._search_orders()
 
     # ==============================
     # ОБРАБОТКА ПОЛУЧЕННЫХ ЗАКАЗОВ
     # ==============================
 
+    def _update_order_counts(self, total, delivered):
+        total_text = "—" if total is None else str(total)
+        delivered_text = "—" if delivered is None else str(delivered)
+        self.total_orders_count_label.configure(text=f"Всего: {total_text}")
+        self.delivered_orders_count_label.configure(
+            text=f"Доставлено: {delivered_text}"
+        )
+
+    def _search_orders(self, _event=None):
+        matching_orders = filter_orders(
+            self.orders,
+            self.order_search_entry.get(),
+        )
+        self._render_orders_table(prepare_orders(matching_orders))
+
+    def _clear_order_search(self):
+        self.order_search_entry.delete(0, "end")
+        self._search_orders()
+
     def _clear_order_rows(self):
-        for row in self.orders_rows_frame.winfo_children():
-            row.destroy()
+        for row_widgets in self._order_row_widgets.values():
+            row_widgets["frame"].pack_forget()
 
     def _fit_table_label(self, label):
         wraplength = max(label.winfo_width() - 16, 32)
@@ -1357,13 +1507,17 @@ class App(ctk.CTk):
                 refresh()
 
             def scroll(event):
-                if getattr(event, "delta", 0):
-                    change(-1 if event.delta > 0 else 1)
+                delta = getattr(event, "delta", 0)
+                if delta:
+                    steps = max(1, round(abs(delta) / 120))
+                    change(-steps if delta > 0 else steps)
+                elif getattr(event, "num", 0) in (4, 5):
+                    change(-1 if event.num == 4 else 1)
                 else:
-                    change(-1 if getattr(event, "num", 0) == 4 else 1)
+                    return
                 return "break"
 
-            ctk.CTkButton(
+            up_button = ctk.CTkButton(
                 wheel,
                 text="▲",
                 width=42,
@@ -1372,11 +1526,12 @@ class App(ctk.CTk):
                 hover_color="#EEF3EE",
                 text_color=MUTED_COLOR,
                 command=lambda: change(-1),
-            ).pack(pady=(0, 1))
+            )
+            up_button.pack(pady=(0, 1))
             previous.pack(pady=1)
             selected.pack(pady=2)
             following.pack(pady=1)
-            ctk.CTkButton(
+            down_button = ctk.CTkButton(
                 wheel,
                 text="▼",
                 width=42,
@@ -1385,8 +1540,9 @@ class App(ctk.CTk):
                 hover_color="#EEF3EE",
                 text_color=MUTED_COLOR,
                 command=lambda: change(1),
-            ).pack(pady=(1, 8))
-            for widget in (wheel, previous, selected, following):
+            )
+            down_button.pack(pady=(1, 8))
+            for widget in (wheel, previous, selected, following, up_button, down_button):
                 widget.bind("<MouseWheel>", scroll, add="+")
                 widget.bind("<Button-4>", scroll, add="+")
                 widget.bind("<Button-5>", scroll, add="+")
@@ -1520,101 +1676,156 @@ class App(ctk.CTk):
         self.orders_scrollable_frame.place_forget()
         self.orders_state_label.configure(text=message, text_color=text_color)
         self.orders_state_label.place(relx=0.5, rely=0.5, anchor="center")
+        self._orders_table_needs_render = True
 
     def _render_orders_table(self, rows: list[OrderTableRow]):
-        self._clear_order_rows()
-
         if not rows:
-            self._show_orders_state("На выбранную дату заказов нет.")
+            if self.order_search_entry.get().strip() and self.orders:
+                message = "По запросу ничего не найдено."
+            else:
+                message = "На выбранную дату заказов нет."
+            self._show_orders_state(message)
             return
 
         orders_by_id = {str(item.get("id")): item for item in self.orders}
+        active_order_ids = set(orders_by_id)
+        for order_id in tuple(self._order_row_widgets):
+            if order_id not in active_order_ids:
+                self._order_row_widgets.pop(order_id)["frame"].destroy()
+        self._clear_order_rows()
+
         for row_index, order in enumerate(rows):
-            row_frame = ctk.CTkFrame(
-                self.orders_rows_frame,
-                fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR,
-                corner_radius=8,
-            )
-            row_frame.pack(fill="x", padx=2, pady=2)
-            open_details = lambda _event, order_id=order.order_id: (
-                self._open_order_details(order_id)
-            )
-            row_frame.bind("<Double-Button-1>", open_details)
+            order_id = order.order_id or f"row:{row_index}"
+            order_data = orders_by_id.get(str(order.order_id))
+            row_widgets = self._order_row_widgets.get(order_id)
+            if row_widgets is None:
+                row_widgets = self._create_order_row(order, order_data)
+                self._order_row_widgets[order_id] = row_widgets
 
-            for column, weight in enumerate(ORDER_COLUMN_WEIGHTS):
-                row_frame.grid_columnconfigure(
-                    column,
-                    weight=int(weight * 10),
-                    uniform="order_columns",
-                )
-
+            row_frame = row_widgets["frame"]
+            row_frame.configure(
+                fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR
+            )
             for column, value in enumerate(order.values):
-                if column == len(ORDER_COLUMN_HEADERS) - 1:
-                    order_data = orders_by_id.get(str(order.order_id))
-                    if order_data is not None:
-                        choices, phone_by_label = self._courier_choices_for_order(
-                            order_data
-                        )
-                        current_phone = order_data.get("courier_phone")
-                        current_label = next(
-                            (
-                                label
-                                for label, phone in phone_by_label.items()
-                                if phone == current_phone
-                            ),
-                            "— Не назначен —",
-                        )
-                        courier_menu = ctk.CTkOptionMenu(
-                            row_frame,
-                            values=list(phone_by_label),
-                            variable=ctk.StringVar(value=current_label),
-                            width=140,
-                            height=32,
-                            fg_color=PRIMARY_COLOR,
-                            button_color=PRIMARY_HOVER_COLOR,
-                            button_hover_color=PRIMARY_HOVER_COLOR,
-                            dropdown_fg_color=SURFACE_COLOR,
-                            dropdown_text_color=TEXT_COLOR,
-                            command=lambda label, item=order_data, mapping=phone_by_label: (
-                                self._assign_order_courier(
-                                    item,
-                                    mapping[label],
-                                )
-                            ),
-                        )
-                        courier_menu.grid(
-                            row=0,
-                            column=column,
-                            sticky="ew",
-                            padx=6,
-                            pady=6,
-                        )
-                        continue
+                cell = row_widgets["cells"].get(column)
+                if cell is not None:
+                    cell.configure(text=value)
 
-                cell = ctk.CTkLabel(
-                    row_frame,
-                    text=value,
-                    font=ctk.CTkFont(family="Arial", size=12),
-                    text_color=TEXT_COLOR,
-                    anchor="w",
-                    justify="left",
-                    wraplength=250 if column in (3, 7) else 150,
+            courier_menu = row_widgets["courier_menu"]
+            if courier_menu is not None and order_data is not None:
+                _, phone_by_label = self._courier_choices_for_order(order_data)
+                current_phone = order_data.get("courier_phone")
+                current_label = next(
+                    (
+                        label
+                        for label, phone in phone_by_label.items()
+                        if phone == current_phone
+                    ),
+                    "— Не назначен —",
                 )
-                cell.bind(
-                    "<Configure>",
-                    lambda _event, label=cell: self._fit_table_label(label),
+                row_widgets["courier_variable"].set(current_label)
+                courier_menu.configure(
+                    values=list(phone_by_label),
+                    command=lambda label, item=order_data, mapping=phone_by_label: (
+                        self._assign_order_courier(item, mapping[label])
+                    ),
                 )
-                cell.bind("<Double-Button-1>", open_details)
-                cell.grid(
-                    row=0,
-                    column=column,
-                    sticky="nsew",
-                    padx=10,
-                    pady=10,
-                )
+
+            row_frame.pack(fill="x", padx=2, pady=2)
 
         self.orders_state_label.place_forget()
         self.orders_scrollable_frame.place(relwidth=1, relheight=1)
+        self._orders_table_needs_render = False
+
+    def _create_order_row(self, order: OrderTableRow, order_data):
+        row_frame = ctk.CTkFrame(
+            self.orders_rows_frame,
+            fg_color=SURFACE_COLOR,
+            corner_radius=8,
+        )
+        open_details = lambda _event, order_id=order.order_id: (
+            self._open_order_details(order_id)
+        )
+        row_frame.bind("<Double-Button-1>", open_details)
+
+        for column, weight in enumerate(ORDER_COLUMN_WEIGHTS):
+            row_frame.grid_columnconfigure(
+                column,
+                weight=int(weight * 10),
+                uniform="order_columns",
+            )
+
+        cells = {}
+        courier_menu = None
+        courier_variable = None
+        if order_data is not None:
+            _, phone_by_label = self._courier_choices_for_order(order_data)
+            current_phone = order_data.get("courier_phone")
+            current_label = next(
+                (
+                    label
+                    for label, phone in phone_by_label.items()
+                    if phone == current_phone
+                ),
+                "— Не назначен —",
+            )
+            courier_variable = ctk.StringVar(value=current_label)
+
+        for column, value in enumerate(order.values):
+            if column == len(ORDER_COLUMN_HEADERS) - 1 and order_data is not None:
+                courier_menu = ctk.CTkOptionMenu(
+                    row_frame,
+                    values=list(phone_by_label),
+                    variable=courier_variable,
+                    width=140,
+                    height=32,
+                    fg_color=PRIMARY_COLOR,
+                    button_color=PRIMARY_HOVER_COLOR,
+                    button_hover_color=PRIMARY_HOVER_COLOR,
+                    dropdown_fg_color=SURFACE_COLOR,
+                    dropdown_text_color=TEXT_COLOR,
+                    command=lambda label, item=order_data, mapping=phone_by_label: (
+                        self._assign_order_courier(item, mapping[label])
+                    ),
+                )
+                courier_menu.grid(
+                    row=0,
+                    column=column,
+                    sticky="ew",
+                    padx=6,
+                    pady=6,
+                )
+                continue
+
+            cell = ctk.CTkLabel(
+                row_frame,
+                text=value,
+                font=ctk.CTkFont(family="Arial", size=12),
+                text_color=TEXT_COLOR,
+                anchor="w",
+                justify="left",
+                wraplength=250 if column in (3, 7) else 150,
+            )
+            cell.bind(
+                "<Configure>",
+                lambda _event, label=cell: self._fit_table_label(label),
+            )
+            cell.bind("<Double-Button-1>", open_details)
+            cell.grid(
+                row=0,
+                column=column,
+                sticky="nsew",
+                padx=10,
+                pady=10,
+            )
+            cells[column] = cell
+
+        return {
+            "frame": row_frame,
+            "cells": cells,
+            "courier_menu": courier_menu,
+            "courier_variable": courier_variable,
+        }
 
     def _courier_choices_for_order(self, order, couriers=None):
         zone_id = order.get("zone_id")
@@ -1679,7 +1890,7 @@ class App(ctk.CTk):
             )
             return
         try:
-            self.order_store.update_order_assignment(
+            courier_changed = self.order_store.update_order_assignment(
                 int(order["id"]),
                 courier_phone,
                 int(order["zone_id"]) if order["zone_id"] is not None else None,
@@ -1697,6 +1908,8 @@ class App(ctk.CTk):
             return
 
         self.load_orders()
+        if courier_changed and courier_phone is not None:
+            self._notify_courier_order_assignment(int(order["id"]))
 
     def _open_order_details(self, order_id):
         if order_id is None:
@@ -1727,7 +1940,7 @@ class App(ctk.CTk):
 
         details_panel = self._open_side_panel(f"Заказ {order['order_no']}", 500)
 
-        details = ctk.CTkScrollableFrame(
+        details = self._create_scrollable_frame(
             details_panel,
             fg_color=BACKGROUND_COLOR,
             corner_radius=10,
@@ -1856,6 +2069,28 @@ class App(ctk.CTk):
         for zone in zones:
             zone_options[str(zone["name"])] = int(zone["id"])
             zone_names[int(zone["id"])] = str(zone["name"])
+        navigation_links = build_navigation_links(order)
+        if navigation_links:
+            ctk.CTkLabel(
+                details,
+                text="Открыть маршрут",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=MUTED_COLOR,
+            ).grid(row=27, column=0, sticky="w", pady=(5, 3))
+            navigation_buttons = ctk.CTkFrame(details, fg_color="transparent")
+            navigation_buttons.grid(row=28, column=0, sticky="ew", pady=(0, 8))
+            navigation_buttons.grid_columnconfigure((0, 1, 2), weight=1)
+            for column, (label, url) in enumerate(navigation_links.items()):
+                ctk.CTkButton(
+                    navigation_buttons,
+                    text=label,
+                    height=34,
+                    fg_color=PRIMARY_COLOR,
+                    hover_color=PRIMARY_HOVER_COLOR,
+                    text_color=SURFACE_COLOR,
+                    command=partial(self._open_navigation_link, url),
+                ).grid(row=0, column=column, sticky="ew", padx=(0, 5))
+
         current_zone_id = order["zone_id"]
         if current_zone_id is not None and int(current_zone_id) not in zone_names:
             inactive_name = str(order.get("zone_name") or "Старая зона")
@@ -1970,8 +2205,22 @@ class App(ctk.CTk):
 
         zone_menu.configure(command=update_courier_choices)
 
+        if order.get("courier_phone"):
+            ctk.CTkButton(
+                details,
+                text="Отправить заказ курьеру ещё раз",
+                height=34,
+                fg_color=PRIMARY_COLOR,
+                hover_color=PRIMARY_HOVER_COLOR,
+                text_color=SURFACE_COLOR,
+                command=partial(
+                    self._notify_courier_order_assignment,
+                    int(order_id),
+                ),
+            ).grid(row=29, column=0, sticky="ew", pady=(2, 4))
+
         buttons = ctk.CTkFrame(details, fg_color="transparent")
-        buttons.grid(row=27, column=0, sticky="ew", pady=(10, 8))
+        buttons.grid(row=30, column=0, sticky="ew", pady=(10, 8))
 
         def save_details():
             try:
@@ -1984,7 +2233,8 @@ class App(ctk.CTk):
                     raise ValueError(
                         "Укажите дату в формате ДД.ММ.ГГГГ."
                     ) from error
-                self.order_store.update_order(
+                courier_phone = courier_options[courier_menu.get()]
+                courier_changed = self.order_store.update_order(
                     int(order_id),
                     recipient=recipient_entry.get(),
                     phone=phone_entry.get(),
@@ -1996,7 +2246,7 @@ class App(ctk.CTk):
                     delivery_time=get_delivery_time(),
                     delivery_time_end=get_delivery_time_end(),
                     comment=comment_entry.get("1.0", "end"),
-                    courier_phone=courier_options[courier_menu.get()],
+                    courier_phone=courier_phone,
                     zone_id=zone_options[zone_menu.get()],
                 )
             except (ValueError, LookupError, sqlite3.Error) as error:
@@ -2011,6 +2261,8 @@ class App(ctk.CTk):
                 return
             self._close_side_panel()
             self.load_orders()
+            if courier_changed and courier_phone is not None:
+                self._notify_courier_order_assignment(int(order_id))
 
         ctk.CTkButton(
             buttons,
@@ -2031,6 +2283,93 @@ class App(ctk.CTk):
             text_color=SURFACE_COLOR,
             command=save_details,
         ).pack(side="right")
+        ctk.CTkButton(
+            buttons,
+            text="Удалить заказ",
+            height=38,
+            fg_color="#B85549",
+            hover_color="#9F443A",
+            text_color=SURFACE_COLOR,
+            command=partial(
+                self._delete_order_permanently,
+                int(order_id),
+                str(order["order_no"]),
+            ),
+        ).pack(side="left")
+
+    def _open_navigation_link(self, url):
+        if not webbrowser.open(url):
+            messagebox.showerror(
+                "Не удалось открыть навигатор",
+                f"Откройте ссылку вручную:\n{url}",
+                parent=self,
+            )
+
+    def _notify_courier_order_assignment(self, order_id):
+        if self.telegram_bot is None:
+            logging.getLogger(__name__).warning(
+                "Could not notify courier for order %s: Telegram bot is unavailable",
+                order_id,
+            )
+            return
+
+        def send_notification():
+            try:
+                sent = self.telegram_bot.send_order_assignment(order_id)
+            except (
+                requests.RequestException,
+                sqlite3.Error,
+                TelegramAPIError,
+                TelegramConflictError,
+            ) as error:
+                logging.getLogger(__name__).exception(
+                    "Could not notify courier for order %s: %s",
+                    order_id,
+                    error,
+                )
+                return
+
+            if not sent:
+                logging.getLogger(__name__).warning(
+                    "Could not notify courier for order %s: courier has no linked Telegram account",
+                    order_id,
+                )
+
+        threading.Thread(target=send_notification, daemon=True).start()
+
+    def _delete_order_permanently(self, order_id, order_no):
+        if self.order_store is None:
+            messagebox.showerror(
+                "Не удалось удалить заказ",
+                f"База данных недоступна: {self.database_error}",
+                parent=self,
+            )
+            return
+        if not messagebox.askyesno(
+            "Удалить заказ",
+            (
+                f"Удалить заказ {order_no} навсегда?\n\n"
+                "Это действие нельзя отменить."
+            ),
+            parent=self,
+        ):
+            return
+
+        try:
+            self.order_store.delete_order(order_id)
+        except (ValueError, LookupError, sqlite3.Error) as error:
+            if isinstance(error, sqlite3.Error):
+                self.database_error = error
+                self._set_database_status(error)
+            messagebox.showerror(
+                "Не удалось удалить заказ",
+                str(error),
+                parent=self,
+            )
+            return
+
+        self._close_side_panel()
+        self.load_orders()
 
     def _add_courier(self):
         if self.order_store is None:
@@ -2360,7 +2699,7 @@ class App(ctk.CTk):
                 anchor="w",
             ).grid(row=0, column=column, sticky="ew", padx=10, pady=10)
 
-        history_frame = ctk.CTkScrollableFrame(
+        history_frame = self._create_scrollable_frame(
             panel_content,
             fg_color=SURFACE_COLOR,
             corner_radius=12,

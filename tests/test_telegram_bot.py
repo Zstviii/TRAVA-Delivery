@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from Module.order_storage import OrderStore
+from Module.navigation_links import build_navigation_links
 from Module.telegram_bot import TelegramBot
 
 
@@ -143,6 +144,50 @@ class TelegramBotTests(unittest.TestCase):
             TelegramBot._format_order(order),
         )
 
+    def test_assignment_sends_order_details_and_navigation_buttons_to_linked_courier(self):
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(code, 12345, 12345, "courier")
+        order_id = self.store.create_order(
+            recipient="Получатель",
+            phone="+7 900 000-00-00",
+            street_address="Ленина, 10",
+            order_date=date.today(),
+        )
+        self.store.assign_courier(order_id, "+7 911 111-11-11")
+        bot = TelegramBot("test-token", self.store)
+
+        with patch.object(bot, "_api_call_using_session") as api_call:
+            sent = bot.send_order_assignment(order_id)
+
+        self.assertTrue(sent)
+        self.assertEqual(api_call.call_args.args[1], "sendMessage")
+        payload = api_call.call_args.args[2]
+        self.assertEqual(payload["chat_id"], "12345")
+        self.assertIn("Адрес: Кировская область, Киров, Ленина, 10", payload["text"])
+        self.assertEqual(
+            [button["text"] for row in payload["reply_markup"]["inline_keyboard"][:2]
+             for button in row],
+            ["2ГИС", "Google Maps", "Яндекс.Навигатор"],
+        )
+
+    def test_assignment_is_not_sent_when_courier_has_not_linked_telegram(self):
+        self.store.add_courier("Курьер", "+7 911 111-11-11")
+        order_id = self.store.create_order(
+            recipient="Получатель",
+            phone="+7 900 000-00-00",
+            street_address="Ленина, 10",
+            order_date=date.today(),
+        )
+        self.store.assign_courier(order_id, "+7 911 111-11-11")
+        bot = TelegramBot("test-token", self.store)
+
+        with patch.object(bot, "_api_call_using_session") as api_call:
+            sent = bot.send_order_assignment(order_id)
+
+        self.assertFalse(sent)
+        api_call.assert_not_called()
+
     def test_order_address_button_opens_details_and_returns_to_inline_list(self):
         courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
         code = self.store.create_telegram_link_code(courier_id)
@@ -151,6 +196,8 @@ class TelegramBotTests(unittest.TestCase):
             recipient="Получатель",
             phone="+7 900 000-00-00",
             street_address="Ленина, 10",
+            latitude=58.601654,
+            longitude=49.614905,
             floor="2",
             apartment="15",
             order_date=date.today(),
@@ -183,9 +230,23 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(api_call.call_args_list[1].args[0], "editMessageText")
         self.assertIn("Квартира: 15", detail_edit["text"])
         self.assertIn("Комментарий: Позвонить", detail_edit["text"])
+        navigation_links = build_navigation_links(self.store.get_order(order_id))
         self.assertEqual(
             detail_edit["reply_markup"]["inline_keyboard"],
             [
+                [
+                    {"text": "2ГИС", "url": navigation_links["2ГИС"]},
+                    {
+                        "text": "Google Maps",
+                        "url": navigation_links["Google Maps"],
+                    },
+                ],
+                [
+                    {
+                        "text": "Яндекс.Навигатор",
+                        "url": navigation_links["Яндекс.Навигатор"],
+                    }
+                ],
                 [
                     {
                         "text": "Доставляется",
@@ -263,7 +324,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(edited_message["message_id"], 88)
         self.assertIn("Статус: Доставляется", edited_message["text"])
         self.assertEqual(
-            edited_message["reply_markup"]["inline_keyboard"][0][0]["text"],
+            edited_message["reply_markup"]["inline_keyboard"][-2][0]["text"],
             "Доставлен",
         )
         self.assertEqual(
@@ -285,7 +346,7 @@ class TelegramBotTests(unittest.TestCase):
             )
         self.assertEqual(api_call.call_args_list[1].args[0], "editMessageText")
         self.assertEqual(
-            api_call.call_args_list[1].args[1]["reply_markup"]["inline_keyboard"][0][
+            api_call.call_args_list[1].args[1]["reply_markup"]["inline_keyboard"][-2][
                 0
             ]["text"],
             "Доставлен",
@@ -314,6 +375,28 @@ class TelegramBotTests(unittest.TestCase):
             api_call.call_args_list[1].args[1]["reply_markup"],
             {
                 "inline_keyboard": [
+                    [
+                        {
+                            "text": "2ГИС",
+                            "url": build_navigation_links(
+                                self.store.get_order(order_id)
+                            )["2ГИС"],
+                        },
+                        {
+                            "text": "Google Maps",
+                            "url": build_navigation_links(
+                                self.store.get_order(order_id)
+                            )["Google Maps"],
+                        },
+                    ],
+                    [
+                        {
+                            "text": "Яндекс.Навигатор",
+                            "url": build_navigation_links(
+                                self.store.get_order(order_id)
+                            )["Яндекс.Навигатор"],
+                        }
+                    ],
                     [{"text": "← К заказам", "callback_data": "orders:list"}]
                 ]
             },
@@ -502,6 +585,122 @@ class TelegramBotTests(unittest.TestCase):
         order = self.store.list_orders(date.today())[0]
         self.assertEqual(order["delivery_time"], "10:10")
         self.assertEqual(order["delivery_time_end"], "11:11")
+
+    def test_florist_menu_includes_unassigned_orders_button(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 12345, "type": "private"},
+                        "from": {"id": 12345},
+                        "text": "/start",
+                    }
+                }
+            )
+
+        self.assertEqual(
+            api_call.call_args.args[1]["reply_markup"]["keyboard"],
+            [[{"text": "Заказы"}], [{"text": "Создать заказ"}]],
+        )
+
+    def test_florist_sees_only_unassigned_orders_and_can_assign_one_to_courier(self):
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(code, 67890, 67890, "courier")
+        unassigned_id = self.store.create_order(
+            recipient="Получатель",
+            phone="+7 900 000-00-00",
+            street_address="Ленина, 10",
+            order_date=date.today(),
+        )
+        assigned_id = self.store.create_order(
+            recipient="Другой получатель",
+            phone="+7 900 000-00-01",
+            street_address="Московская, 1",
+            order_date=date.today(),
+        )
+        self.store.assign_courier(assigned_id, "+7 911 111-11-11")
+        on_order_updated = Mock()
+        bot = TelegramBot(
+            "test-token",
+            self.store,
+            on_order_updated=on_order_updated,
+        )
+        bot.florist_telegram_ids = {"12345"}
+
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 12345, "type": "private"},
+                        "from": {"id": 12345},
+                        "text": "Заказы",
+                    }
+                }
+            )
+
+        list_payload = api_call.call_args.args[1]
+        self.assertIn("неназначенный заказ", list_payload["text"])
+        self.assertEqual(
+            list_payload["reply_markup"]["inline_keyboard"][0][0][
+                "callback_data"
+            ],
+            f"florist:order:{unassigned_id}",
+        )
+        self.assertNotIn(f"florist:order:{assigned_id}", str(list_payload))
+
+        with (
+            patch.object(bot, "_api_call") as api_call,
+            patch.object(bot, "_api_call_using_session") as courier_api_call,
+        ):
+            bot._handle_update(
+                {
+                    "callback_query": {
+                        "id": "select-order",
+                        "from": {"id": 12345},
+                        "message": {
+                            "message_id": 88,
+                            "chat": {"id": 12345},
+                        },
+                        "data": f"florist:order:{unassigned_id}",
+                    }
+                }
+            )
+            order_markup = api_call.call_args_list[1].args[1]["reply_markup"]
+            self.assertEqual(
+                order_markup["inline_keyboard"][0][0]["callback_data"],
+                f"florist:assign:{unassigned_id}:{courier_id}",
+            )
+
+            api_call.reset_mock()
+            bot._handle_update(
+                {
+                    "callback_query": {
+                        "id": "select-courier",
+                        "from": {"id": 12345},
+                        "message": {
+                            "message_id": 88,
+                            "chat": {"id": 12345},
+                        },
+                        "data": f"florist:assign:{unassigned_id}:{courier_id}",
+                    }
+                }
+            )
+
+        saved = self.store.get_order(unassigned_id)
+        self.assertEqual(saved["courier_id"], courier_id)
+        self.assertEqual(saved["status"], "Взят курьером")
+        self.assertEqual(courier_api_call.call_args.args[1], "sendMessage")
+        self.assertEqual(courier_api_call.call_args.args[2]["chat_id"], "67890")
+        self.assertIn("Ленина, 10", courier_api_call.call_args.args[2]["text"])
+        self.assertEqual(
+            api_call.call_args_list[1].args[1]["text"],
+            "Заказ назначен курьеру Курьер.",
+        )
+        on_order_updated.assert_called_once_with()
 
     def test_telegram_user_not_in_florist_ids_cannot_create_orders(self):
         bot = TelegramBot("test-token", self.store)

@@ -1,4 +1,5 @@
 import os
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
@@ -10,6 +11,7 @@ import requests
 from dotenv import load_dotenv
 
 from Module.address_lookup import resolve_delivery_address
+from Module.navigation_links import build_navigation_links
 from Module.order_processing import ADDRESS_PREFIX
 from Module.order_storage import OrderStore
 
@@ -49,7 +51,15 @@ class TelegramBot:
         self.florist_sessions: dict[str, dict[str, object]] = {}
 
     def _api_call(self, method: str, payload: dict[str, object] | None = None):
-        response = self.session.post(
+        return self._api_call_using_session(self.session, method, payload)
+
+    def _api_call_using_session(
+        self,
+        session: requests.Session,
+        method: str,
+        payload: dict[str, object] | None = None,
+    ):
+        response = session.post(
             TELEGRAM_API_URL.format(token=self.token, method=method),
             json=payload or {},
             timeout=(5, 35),
@@ -61,6 +71,20 @@ class TelegramBot:
         if not isinstance(result, Mapping) or not result.get("ok") or "result" not in result:
             raise TelegramAPIError
         return result["result"]
+
+    def send_order_assignment(self, order_id: int) -> bool:
+        order = self.order_store.get_order(order_id)
+        if order is None or order.get("courier_telegram_chat_id") is None:
+            return False
+
+        payload = {
+            "chat_id": order["courier_telegram_chat_id"],
+            "text": self._format_order(order),
+            "reply_markup": self._order_keyboard(order),
+        }
+        with requests.Session() as session:
+            self._api_call_using_session(session, "sendMessage", payload)
+        return True
 
     def run(
         self,
@@ -251,11 +275,25 @@ class TelegramBot:
 
     @staticmethod
     def _florist_keyboard() -> dict[str, object]:
-        return {"keyboard": [[{"text": CREATE_ORDER_BUTTON}]], "resize_keyboard": True}
+        return {
+            "keyboard": [
+                [{"text": ORDERS_BUTTON}],
+                [{"text": CREATE_ORDER_BUTTON}],
+            ],
+            "resize_keyboard": True,
+        }
 
     def _handle_florist_message(self, chat_id: int | str, text: str) -> None:
         key = str(chat_id)
         value = text.strip()
+        if value.casefold() in {ORDERS_BUTTON.casefold(), "/orders"}:
+            orders = self.order_store.list_unassigned_orders()
+            self._send_message(
+                chat_id,
+                self._florist_orders_text(orders),
+                reply_markup=self._florist_orders_keyboard(orders),
+            )
+            return
         if value.casefold() in {"/cancel", "отмена", "отменить"}:
             self.florist_sessions.pop(key, None)
             self._send_message(chat_id, "Создание заказа отменено.", reply_markup=self._florist_keyboard())
@@ -416,7 +454,110 @@ class TelegramBot:
         )
         self._send_message(chat_id, preview, reply_markup={"inline_keyboard": [[{"text": "Сохранить заказ", "callback_data": "florist:create"}, {"text": "Отменить", "callback_data": "florist:cancel"}]]})
 
+    @staticmethod
+    def _florist_orders_text(orders: list[Mapping[str, object]]) -> str:
+        if not orders:
+            return "Сейчас нет неназначенных заказов."
+        return "Выберите неназначенный заказ:"
+
+    @staticmethod
+    def _florist_orders_keyboard(
+        orders: list[Mapping[str, object]],
+    ) -> dict[str, object]:
+        buttons = []
+        for order in orders:
+            order_id = int(order["id"])
+            order_no = str(order.get("order_no") or f"Заказ {order_id}")
+            address = str(order.get("street_address") or "Адрес не указан")
+            button_text = f"{order_no} · {address}"
+            if len(button_text) > 64:
+                button_text = button_text[:63].rstrip() + "…"
+            buttons.append(
+                [
+                    {
+                        "text": button_text,
+                        "callback_data": f"florist:order:{order_id}",
+                    }
+                ]
+            )
+        buttons.append(
+            [{"text": "Обновить", "callback_data": "florist:orders"}]
+        )
+        return {"inline_keyboard": buttons}
+
+    @staticmethod
+    def _florist_couriers_keyboard(
+        order_id: int,
+        couriers: list[Mapping[str, object]],
+    ) -> dict[str, object]:
+        buttons = []
+        for courier in couriers:
+            courier_id = int(courier["id"])
+            name = str(courier.get("name") or "Курьер")
+            buttons.append(
+                [
+                    {
+                        "text": name[:64],
+                        "callback_data": (
+                            f"florist:assign:{order_id}:{courier_id}"
+                        ),
+                    }
+                ]
+            )
+        buttons.append(
+            [{"text": "← К заказам", "callback_data": "florist:orders"}]
+        )
+        return {"inline_keyboard": buttons}
+
     def _handle_florist_callback(self, callback_id: object, chat_id: int | str, message_id: int, data: str) -> None:
+        if data == "florist:orders":
+            try:
+                orders = self.order_store.list_unassigned_orders()
+            except sqlite3.Error:
+                self._api_call(
+                    "answerCallbackQuery",
+                    {"callback_query_id": callback_id},
+                )
+                return
+            self._api_call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_id},
+            )
+            self._api_call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": self._florist_orders_text(orders),
+                    "reply_markup": self._florist_orders_keyboard(orders),
+                },
+            )
+            return
+
+        order_match = re.fullmatch(r"florist:order:([1-9][0-9]{0,17})", data)
+        if order_match is not None:
+            self._show_florist_order(
+                callback_id,
+                chat_id,
+                message_id,
+                int(order_match.group(1)),
+            )
+            return
+
+        assignment_match = re.fullmatch(
+            r"florist:assign:([1-9][0-9]{0,17}):([1-9][0-9]{0,17})",
+            data,
+        )
+        if assignment_match is not None:
+            self._assign_florist_order(
+                callback_id,
+                chat_id,
+                message_id,
+                int(assignment_match.group(1)),
+                int(assignment_match.group(2)),
+            )
+            return
+
         key = str(chat_id)
         session = self.florist_sessions.get(key)
         if session is None or session.get("step") != "confirm":
@@ -460,6 +601,131 @@ class TelegramBot:
         self._api_call("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": f"Заказ {order_no} успешно сохранён в локальную базу Trava."})
         if self.on_order_updated is not None:
             self.on_order_updated()
+
+    def _show_florist_order(
+        self,
+        callback_id: object,
+        chat_id: int | str,
+        message_id: int,
+        order_id: int,
+    ) -> None:
+        try:
+            order = self.order_store.get_order(order_id)
+            couriers = self.order_store.list_couriers()
+        except sqlite3.Error:
+            order = None
+            couriers = []
+
+        if order is None or order.get("courier_phone"):
+            text = "Заказ уже назначен или больше не найден."
+            markup = {
+                "inline_keyboard": [
+                    [{"text": "← К неназначенным заказам", "callback_data": "florist:orders"}]
+                ]
+            }
+        elif not couriers:
+            text = "Нет активных курьеров для назначения."
+            markup = {
+                "inline_keyboard": [
+                    [{"text": "← К неназначенным заказам", "callback_data": "florist:orders"}]
+                ]
+            }
+        else:
+            delivery_time = str(order.get("delivery_time") or "")
+            delivery_time_end = str(order.get("delivery_time_end") or "")
+            if delivery_time and delivery_time_end:
+                delivery_time = f"{delivery_time}–{delivery_time_end}"
+            text = "\n".join(
+                (
+                    f"Заказ {order['order_no']}",
+                    f"Адрес: {order['street_address']}",
+                    f"Дата и время: {order['order_date']} {delivery_time}".strip(),
+                    f"Получатель: {order['recipient']}",
+                    f"Телефон: {order['phone']}",
+                    "",
+                    "Выберите курьера:",
+                )
+            )
+            markup = self._florist_couriers_keyboard(order_id, couriers)
+
+        self._api_call(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_id},
+        )
+        self._api_call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "reply_markup": markup,
+            },
+        )
+
+    def _assign_florist_order(
+        self,
+        callback_id: object,
+        chat_id: int | str,
+        message_id: int,
+        order_id: int,
+        courier_id: int,
+    ) -> None:
+        self._api_call(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_id},
+        )
+        try:
+            assigned = self.order_store.assign_unassigned_order(
+                order_id,
+                courier_id,
+            )
+            courier = next(
+                (
+                    item
+                    for item in self.order_store.list_couriers()
+                    if int(item["id"]) == courier_id
+                ),
+                None,
+            )
+        except (ValueError, LookupError, sqlite3.Error):
+            assigned = False
+            courier = None
+
+        if not assigned or courier is None:
+            text = "Заказ уже назначен или курьер больше недоступен."
+        else:
+            if self.on_order_updated is not None:
+                self.on_order_updated()
+            try:
+                message_sent = self.send_order_assignment(order_id)
+            except (requests.RequestException, TelegramAPIError, TelegramConflictError):
+                logging.getLogger(__name__).exception(
+                    "Could not notify courier for florist-assigned order %s",
+                    order_id,
+                )
+                message_sent = False
+            text = f"Заказ назначен курьеру {courier['name']}."
+            if not message_sent:
+                text += " Не удалось отправить курьеру сообщение в Telegram."
+
+        self._api_call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": text,
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "К неназначенным заказам",
+                                "callback_data": "florist:orders",
+                            }
+                        ]
+                    ]
+                },
+            },
+        )
 
     def _send_orders(self, chat_id: int | str) -> None:
         courier = self.order_store.get_courier_by_telegram_chat_id(chat_id)
@@ -541,6 +807,22 @@ class TelegramBot:
     @staticmethod
     def _order_keyboard(order: Mapping[str, object]) -> dict[str, object]:
         rows = []
+        navigation_links = build_navigation_links(order)
+        if navigation_links:
+            rows.append(
+                [
+                    {"text": "2ГИС", "url": navigation_links["2ГИС"]},
+                    {"text": "Google Maps", "url": navigation_links["Google Maps"]},
+                ]
+            )
+            rows.append(
+                [
+                    {
+                        "text": "Яндекс.Навигатор",
+                        "url": navigation_links["Яндекс.Навигатор"],
+                    }
+                ]
+            )
         action = {
             "Взят курьером": ("Доставляется", "in_transit"),
             "Доставляется": ("Доставлен", "delivered"),
