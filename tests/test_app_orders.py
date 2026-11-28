@@ -1,4 +1,6 @@
+import queue
 import sqlite3
+import threading
 import unittest
 from datetime import date
 from unittest.mock import Mock, patch
@@ -82,18 +84,26 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.selected_date = selected_day
         app.orders = []
         app.couriers = []
+        app._orders_load_generation = 0
         app.order_search_entry = Mock()
         app.order_search_entry.get.return_value = ""
         app.total_orders_count_label = Mock()
         app.delivered_orders_count_label = Mock()
         app._orders_table_needs_render = True
+        app._background_ui_updates = queue.SimpleQueue()
+        app.telegram_stop_event = threading.Event()
+        app.after = Mock()
 
         with (
             patch.object(App, "_show_orders_state"),
             patch.object(App, "_set_database_status"),
-            patch.object(App, "_render_orders_table") as render,
+            patch.object(App, "_search_orders") as render,
+            patch("app.threading.Thread") as worker,
         ):
             App.load_orders(app)
+            store.list_orders.assert_not_called()
+            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+            App._process_background_ui_updates(app)
 
         store.list_orders.assert_called_once_with(selected_day)
         store.get_order_counts.assert_called_once_with(selected_day)
@@ -104,7 +114,8 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.delivered_orders_count_label.configure.assert_called_once_with(
             text="Доставлено: 0"
         )
-        self.assertEqual(len(render.call_args.args[-1]), 1)
+        render.assert_called_once_with()
+        self.assertEqual(len(app.orders), 1)
 
     def test_refresh_skips_table_rebuild_when_order_data_is_unchanged(self):
         orders = [{"id": 1, "order_no": "ORD-000001"}]
@@ -119,20 +130,65 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.selected_date = date(2026, 11, 27)
         app.orders = orders.copy()
         app.couriers = couriers.copy()
+        app._orders_load_generation = 0
         app._orders_table_needs_render = False
+        app._background_ui_updates = queue.SimpleQueue()
+        app.telegram_stop_event = threading.Event()
+        app.after = Mock()
         app.total_orders_count_label = Mock()
         app.delivered_orders_count_label = Mock()
         app._set_database_status = Mock()
 
         with (
-            patch.object(App, "_render_orders_table") as render,
+            patch.object(App, "_search_orders") as render,
             patch.object(App, "_show_orders_state") as show_state,
+            patch("app.threading.Thread") as worker,
         ):
             App.load_orders(app)
+            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+            App._process_background_ui_updates(app)
 
         render.assert_not_called()
         show_state.assert_not_called()
         self.assertEqual(app.orders, [{"id": 1, "order_no": "ORD-000001"}])
+
+    def test_stale_order_load_result_does_not_replace_newer_date(self):
+        app = App.__new__(App)
+        app._orders_load_generation = 2
+        app.orders = [{"id": 2, "order_no": "ORD-000002"}]
+        app.couriers = []
+        app.total_orders_count_label = Mock()
+        app.delivered_orders_count_label = Mock()
+        app._set_database_status = Mock()
+        app._search_orders = Mock()
+
+        App._apply_loaded_orders(
+            app,
+            1,
+            [{"id": 1, "order_no": "ORD-000001"}],
+            {"total": 1, "delivered": 0},
+            [],
+        )
+
+        self.assertEqual(app.orders, [{"id": 2, "order_no": "ORD-000002"}])
+        app.total_orders_count_label.configure.assert_not_called()
+        app._search_orders.assert_not_called()
+
+    def test_selecting_date_restores_focus_after_closing_calendar(self):
+        selected_day = date(2026, 11, 27)
+        app = App.__new__(App)
+        app.date_picker_button = Mock()
+        popup = Mock()
+        popup.winfo_exists.return_value = True
+        app._calendar_popup = popup
+        app.after_idle = Mock()
+        app.load_orders = Mock()
+
+        App._select_date(app, selected_day)
+
+        popup.destroy.assert_called_once_with()
+        app.after_idle.assert_called_once_with(app.date_picker_button.focus_set)
+        app.load_orders.assert_called_once_with(selected_day)
 
     def test_trackpad_scroll_event_moves_the_hovered_scrollable_frame(self):
         scrollable = Mock()
@@ -210,6 +266,30 @@ class LocalOrderLoadingTests(unittest.TestCase):
         self.assertTrue(thread.call_args.kwargs["daemon"])
         thread.call_args.kwargs["target"]()
         app.telegram_bot.send_order_assignment.assert_called_once_with(42)
+
+    def test_background_callbacks_queue_ui_updates_for_main_thread(self):
+        app = App.__new__(App)
+        app.telegram_stop_event = threading.Event()
+        app._background_ui_updates = queue.SimpleQueue()
+        app._set_telegram_status = Mock()
+        app._refresh_couriers = Mock()
+        app.load_orders = Mock()
+        app.after = Mock()
+
+        App._queue_telegram_status(app, "Telegram подключён", True)
+        App._queue_courier_refresh(app)
+        App._queue_order_refresh(app)
+
+        app.after.assert_not_called()
+        App._process_background_ui_updates(app)
+
+        app._set_telegram_status.assert_called_once_with("Telegram подключён", True)
+        app._refresh_couriers.assert_called_once_with()
+        app.load_orders.assert_called_once_with()
+        app.after.assert_called_once_with(
+            50,
+            App._process_background_ui_updates.__get__(app),
+        )
 
     def test_selecting_courier_from_orders_table_sends_assignment(self):
         app = App.__new__(App)

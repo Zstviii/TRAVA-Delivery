@@ -1,6 +1,7 @@
 import calendar
 import logging
 import os
+import queue
 import sqlite3
 import sys
 import threading
@@ -90,6 +91,8 @@ class App(ctk.CTk):
         self.couriers = []
         self._orders_table_needs_render = True
         self._order_row_widgets = {}
+        self._orders_load_generation = 0
+        self._table_render_generation = 0
         self.selected_date = date.today()
         self._calendar_popup = None
         self._calendar_month = self.selected_date.replace(day=1)
@@ -101,6 +104,7 @@ class App(ctk.CTk):
         self.bind_all("<Button-4>", self._scroll_scrollable_frame, add="+")
         self.bind_all("<Button-5>", self._scroll_scrollable_frame, add="+")
         self.telegram_stop_event = threading.Event()
+        self._background_ui_updates = queue.SimpleQueue()
         self.telegram_bot = None
         self.telegram_thread = None
         self.telegram_username = None
@@ -123,6 +127,7 @@ class App(ctk.CTk):
         # Загружаем заказы при запуске
         self.load_orders()
         self._render_couriers_table()
+        self.after(50, self._process_background_ui_updates)
         self.after(100, self._start_telegram_bot)
 
     # ==============================
@@ -672,6 +677,7 @@ class App(ctk.CTk):
         if self._calendar_popup is not None and self._calendar_popup.winfo_exists():
             self._calendar_popup.destroy()
         self._calendar_popup = None
+        self.after_idle(self.date_picker_button.focus_set)
         self.load_orders(selected_day)
 
     def _open_order_form(self):
@@ -881,6 +887,7 @@ class App(ctk.CTk):
             text_color=SURFACE_COLOR,
             command=save_order,
         ).pack(side="right")
+        self.after_idle(recipient_entry.focus_set)
 
     # ==============================
     # СТРАНИЦА КУРЬЕРОВ
@@ -1326,6 +1333,8 @@ class App(ctk.CTk):
         if selected_day is None:
             selected_day = self.selected_date
 
+        self._orders_load_generation += 1
+        generation = self._orders_load_generation
         if not self.orders or self._orders_table_needs_render:
             self._show_orders_state("Загрузка заказов...")
         if self.order_store is None:
@@ -1338,18 +1347,51 @@ class App(ctk.CTk):
             )
             return
 
+        threading.Thread(
+            target=self._load_orders_in_background,
+            args=(selected_day, generation),
+            name=f"orders-loader-{generation}",
+            daemon=True,
+        ).start()
+
+    def _load_orders_in_background(self, selected_day, generation):
         try:
             orders = self.order_store.list_orders(selected_day)
             order_counts = self.order_store.get_order_counts(selected_day)
             couriers = self.order_store.list_couriers(include_archived=True)
         except (OSError, sqlite3.Error) as error:
-            self.database_error = error
-            self._update_order_counts(None, None)
-            self._set_database_status(error)
-            self._show_orders_state(
-                f"Не удалось загрузить заказы из базы данных:\n{error}",
-                text_color=ERROR_COLOR,
+            self._background_ui_updates.put(
+                lambda token=generation, load_error=error: (
+                    self._show_order_load_error(token, load_error)
+                )
             )
+            return
+
+        self._background_ui_updates.put(
+            lambda token=generation, loaded_orders=orders, counts=order_counts, loaded_couriers=couriers: (
+                self._apply_loaded_orders(
+                    token,
+                    loaded_orders,
+                    counts,
+                    loaded_couriers,
+                )
+            )
+        )
+
+    def _show_order_load_error(self, generation, error):
+        if generation != self._orders_load_generation:
+            return
+
+        self.database_error = error
+        self._update_order_counts(None, None)
+        self._set_database_status(error)
+        self._show_orders_state(
+            f"Не удалось загрузить заказы из базы данных:\n{error}",
+            text_color=ERROR_COLOR,
+        )
+
+    def _apply_loaded_orders(self, generation, orders, order_counts, couriers):
+        if generation != self._orders_load_generation:
             return
 
         should_render = (
@@ -1672,6 +1714,7 @@ class App(ctk.CTk):
             )
 
     def _show_orders_state(self, message, text_color=MUTED_COLOR):
+        self._table_render_generation += 1
         self._clear_order_rows()
         self.orders_scrollable_frame.place_forget()
         self.orders_state_label.configure(text=message, text_color=text_color)
@@ -1687,6 +1730,8 @@ class App(ctk.CTk):
             self._show_orders_state(message)
             return
 
+        self._table_render_generation += 1
+        generation = self._table_render_generation
         orders_by_id = {str(item.get("id")): item for item in self.orders}
         active_order_ids = set(orders_by_id)
         for order_id in tuple(self._order_row_widgets):
@@ -1694,48 +1739,60 @@ class App(ctk.CTk):
                 self._order_row_widgets.pop(order_id)["frame"].destroy()
         self._clear_order_rows()
 
-        for row_index, order in enumerate(rows):
-            order_id = order.order_id or f"row:{row_index}"
-            order_data = orders_by_id.get(str(order.order_id))
-            row_widgets = self._order_row_widgets.get(order_id)
-            if row_widgets is None:
-                row_widgets = self._create_order_row(order, order_data)
-                self._order_row_widgets[order_id] = row_widgets
-
-            row_frame = row_widgets["frame"]
-            row_frame.configure(
-                fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR
-            )
-            for column, value in enumerate(order.values):
-                cell = row_widgets["cells"].get(column)
-                if cell is not None:
-                    cell.configure(text=value)
-
-            courier_menu = row_widgets["courier_menu"]
-            if courier_menu is not None and order_data is not None:
-                _, phone_by_label = self._courier_choices_for_order(order_data)
-                current_phone = order_data.get("courier_phone")
-                current_label = next(
-                    (
-                        label
-                        for label, phone in phone_by_label.items()
-                        if phone == current_phone
-                    ),
-                    "— Не назначен —",
-                )
-                row_widgets["courier_variable"].set(current_label)
-                courier_menu.configure(
-                    values=list(phone_by_label),
-                    command=lambda label, item=order_data, mapping=phone_by_label: (
-                        self._assign_order_courier(item, mapping[label])
-                    ),
-                )
-
-            row_frame.pack(fill="x", padx=2, pady=2)
-
         self.orders_state_label.place_forget()
         self.orders_scrollable_frame.place(relwidth=1, relheight=1)
-        self._orders_table_needs_render = False
+
+        def render_batch(start_index):
+            if generation != self._table_render_generation:
+                return
+
+            end_index = min(start_index + 10, len(rows))
+            for row_index in range(start_index, end_index):
+                order = rows[row_index]
+                order_id = order.order_id or f"row:{row_index}"
+                order_data = orders_by_id.get(str(order.order_id))
+                row_widgets = self._order_row_widgets.get(order_id)
+                if row_widgets is None:
+                    row_widgets = self._create_order_row(order, order_data)
+                    self._order_row_widgets[order_id] = row_widgets
+
+                row_frame = row_widgets["frame"]
+                row_frame.configure(
+                    fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR
+                )
+                for column, value in enumerate(order.values):
+                    cell = row_widgets["cells"].get(column)
+                    if cell is not None:
+                        cell.configure(text=value)
+
+                courier_menu = row_widgets["courier_menu"]
+                if courier_menu is not None and order_data is not None:
+                    _, phone_by_label = self._courier_choices_for_order(order_data)
+                    current_phone = order_data.get("courier_phone")
+                    current_label = next(
+                        (
+                            label
+                            for label, phone in phone_by_label.items()
+                            if phone == current_phone
+                        ),
+                        "— Не назначен —",
+                    )
+                    row_widgets["courier_variable"].set(current_label)
+                    courier_menu.configure(
+                        values=list(phone_by_label),
+                        command=lambda label, item=order_data, mapping=phone_by_label: (
+                            self._assign_order_courier(item, mapping[label])
+                        ),
+                    )
+
+                row_frame.pack(fill="x", padx=2, pady=2)
+
+            if end_index < len(rows):
+                self.after(1, lambda next_index=end_index: render_batch(next_index))
+            else:
+                self._orders_table_needs_render = False
+
+        render_batch(0)
 
     def _create_order_row(self, order: OrderTableRow, order_data):
         row_frame = ctk.CTkFrame(
@@ -3019,6 +3076,7 @@ class App(ctk.CTk):
         self.telegram_thread = threading.Thread(
             target=self.telegram_bot.run,
             args=(self.telegram_stop_event, self._queue_telegram_status),
+            name="telegram-polling",
             daemon=True,
         )
         self.telegram_thread.start()
@@ -3026,21 +3084,31 @@ class App(ctk.CTk):
     def _queue_telegram_status(self, text, connected):
         if self.telegram_stop_event.is_set():
             return
-        self.after(
-            0,
+        self._background_ui_updates.put(
             lambda status=text, is_connected=connected: self._set_telegram_status(
-                status,
-                is_connected,
-            ),
+                status, is_connected
+            )
         )
 
     def _queue_courier_refresh(self):
         if not self.telegram_stop_event.is_set():
-            self.after(0, self._refresh_couriers)
+            self._background_ui_updates.put(self._refresh_couriers)
 
     def _queue_order_refresh(self):
         if not self.telegram_stop_event.is_set():
-            self.after(0, self.load_orders)
+            self._background_ui_updates.put(self.load_orders)
+
+    def _process_background_ui_updates(self):
+        if self.telegram_stop_event.is_set():
+            return
+
+        self.after(50, self._process_background_ui_updates)
+        while True:
+            try:
+                update = self._background_ui_updates.get_nowait()
+            except queue.Empty:
+                break
+            update()
 
     def _refresh_couriers(self):
         if self.order_store is None:
