@@ -2,6 +2,7 @@ import queue
 import sqlite3
 import threading
 import unittest
+from concurrent.futures import Future
 from datetime import date
 from unittest.mock import Mock, patch
 
@@ -103,6 +104,7 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.orders = []
         app.couriers = []
         app._orders_load_generation = 0
+        app._orders_load_future = None
         app.order_search_entry = Mock()
         app.order_search_entry.get.return_value = ""
         app.total_orders_count_label = Mock()
@@ -111,17 +113,23 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app._background_ui_updates = queue.SimpleQueue()
         app.telegram_stop_event = threading.Event()
         app.after = Mock()
+        app._background_executor = Mock()
+        submitted_work = {}
+
+        def capture_work(target, *args):
+            submitted_work["work"] = lambda: target(*args)
+
+        app._background_executor.submit.side_effect = capture_work
 
         with (
             patch.object(App, "_show_orders_state"),
             patch.object(App, "_set_database_status"),
             patch.object(App, "_search_orders") as render,
             patch.object(App, "_render_couriers_table") as render_couriers,
-            patch("app.threading.Thread") as worker,
         ):
             App.load_orders(app)
             store.list_orders.assert_not_called()
-            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+            submitted_work["work"]()
             App._process_background_ui_updates(app)
 
         store.list_orders.assert_called_once_with(selected_day)
@@ -151,10 +159,18 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.orders = orders.copy()
         app.couriers = couriers.copy()
         app._orders_load_generation = 0
+        app._orders_load_future = None
         app._orders_table_needs_render = False
         app._background_ui_updates = queue.SimpleQueue()
         app.telegram_stop_event = threading.Event()
         app.after = Mock()
+        app._background_executor = Mock()
+        submitted_work = {}
+
+        def capture_work(target, *args):
+            submitted_work["work"] = lambda: target(*args)
+
+        app._background_executor.submit.side_effect = capture_work
         app.total_orders_count_label = Mock()
         app.delivered_orders_count_label = Mock()
         app._set_database_status = Mock()
@@ -162,10 +178,9 @@ class LocalOrderLoadingTests(unittest.TestCase):
         with (
             patch.object(App, "_search_orders") as render,
             patch.object(App, "_show_orders_state") as show_state,
-            patch("app.threading.Thread") as worker,
         ):
             App.load_orders(app)
-            worker.call_args.kwargs["target"](*worker.call_args.kwargs["args"])
+            submitted_work["work"]()
             App._process_background_ui_updates(app)
 
         render.assert_not_called()
@@ -250,6 +265,10 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.database_error = None
         app._close_side_panel = Mock()
         app.load_orders = Mock()
+        app._side_panel = object()
+        app._run_background_task = Mock(
+            side_effect=lambda task, on_success, _on_error: on_success(task())
+        )
 
         with patch("app.messagebox.askyesno", return_value=True) as confirm:
             App._delete_order_permanently(app, 12, "ORD-000012")
@@ -266,6 +285,7 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.database_error = None
         app._close_side_panel = Mock()
         app.load_orders = Mock()
+        app._side_panel = None
 
         with patch("app.messagebox.askyesno", return_value=False):
             App._delete_order_permanently(app, 12, "ORD-000012")
@@ -278,13 +298,13 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app = App.__new__(App)
         app.telegram_bot = Mock()
         app.telegram_bot.send_order_assignment.return_value = True
+        app._background_executor = Mock()
 
-        with patch("app.threading.Thread") as thread:
+        with patch.object(app._background_executor, "submit") as submit:
             App._notify_courier_order_assignment(app, 42)
 
-        thread.assert_called_once()
-        self.assertTrue(thread.call_args.kwargs["daemon"])
-        thread.call_args.kwargs["target"]()
+        submit.assert_called_once()
+        submit.call_args.args[0]()
         app.telegram_bot.send_order_assignment.assert_called_once_with(42)
 
     def test_background_callbacks_queue_ui_updates_for_main_thread(self):
@@ -307,9 +327,71 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app._refresh_couriers.assert_called_once_with()
         app.load_orders.assert_called_once_with()
         app.after.assert_called_once_with(
-            50,
+            30,
             App._process_background_ui_updates.__get__(app),
         )
+
+    def test_background_task_applies_results_only_from_ui_update_queue(self):
+        app = App.__new__(App)
+        future = Future()
+        app._background_executor = Mock()
+        app._background_executor.submit.return_value = future
+        app._background_ui_updates = queue.SimpleQueue()
+        app.telegram_stop_event = threading.Event()
+        app.after = Mock()
+        on_success = Mock()
+        on_error = Mock()
+
+        App._run_background_task(
+            app,
+            lambda: "result",
+            on_success,
+            on_error,
+        )
+        future.set_result("result")
+
+        on_success.assert_not_called()
+        App._process_background_ui_updates(app)
+
+        on_success.assert_called_once_with("result")
+        on_error.assert_not_called()
+
+    def test_background_task_reports_worker_errors_on_ui_thread(self):
+        app = App.__new__(App)
+        future = Future()
+        app._background_executor = Mock()
+        app._background_executor.submit.return_value = future
+        app._background_ui_updates = queue.SimpleQueue()
+        app.telegram_stop_event = threading.Event()
+        app.after = Mock()
+        on_success = Mock()
+        on_error = Mock()
+        failure = RuntimeError("worker failed")
+
+        App._run_background_task(
+            app,
+            lambda: None,
+            on_success,
+            on_error,
+        )
+        future.set_exception(failure)
+        App._process_background_ui_updates(app)
+
+        on_success.assert_not_called()
+        on_error.assert_called_once_with(failure)
+
+    def test_search_key_events_are_debounced(self):
+        app = App.__new__(App)
+        app._search_after_id = "previous"
+        app.after_cancel = Mock()
+        app.after = Mock(return_value="scheduled")
+        app._run_order_search = Mock()
+
+        App._search_orders(app, object())
+
+        app.after_cancel.assert_called_once_with("previous")
+        app.after.assert_called_once_with(120, app._run_order_search)
+        app._run_order_search.assert_not_called()
 
     def test_selecting_courier_from_orders_table_sends_assignment(self):
         app = App.__new__(App)
@@ -318,6 +400,10 @@ class LocalOrderLoadingTests(unittest.TestCase):
         app.database_error = None
         app.load_orders = Mock()
         app._notify_courier_order_assignment = Mock()
+        app._order_assignment_in_progress = set()
+        app._run_background_task = Mock(
+            side_effect=lambda task, on_success, _on_error: on_success(task())
+        )
 
         App._assign_order_courier(
             app,

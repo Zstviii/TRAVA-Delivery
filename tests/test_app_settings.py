@@ -81,7 +81,11 @@ class AppSettingsTests(unittest.TestCase):
         app.telegram_thread = Mock()
         app.telegram_thread.is_alive.return_value = True
         app.settings_status_label = Mock()
+        app.settings_save_button = Mock()
         app._restart_telegram_bot = Mock()
+        app._run_background_task = Mock(
+            side_effect=lambda task, on_success, _on_error: on_success(task())
+        )
 
         with patch("app.save_app_settings") as save_settings, patch.dict(
             os.environ,
@@ -110,7 +114,11 @@ class AppSettingsTests(unittest.TestCase):
         app.telegram_bot = None
         app.telegram_thread = None
         app.settings_status_label = Mock()
+        app.settings_save_button = Mock()
         app._restart_telegram_bot = Mock()
+        app._run_background_task = Mock(
+            side_effect=lambda task, on_success, _on_error: on_success(task())
+        )
         with patch("app.save_app_settings"), patch.dict(
             os.environ,
             {key: "" for key in APP_ENV_KEYS},

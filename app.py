@@ -1,10 +1,12 @@
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import queue
 import sqlite3
 import sys
 import threading
+import time
 import webbrowser
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -105,43 +107,6 @@ class App(ctk.CTk):
         if passphrase is None:
             self.destroy()
             return
-        try:
-            needs_confirmation = not OrderStore.has_encryption_metadata()
-        except (OSError, sqlite3.Error) as error:
-            messagebox.showerror(
-                "База данных не открыта",
-                f"Не удалось проверить базу данных: {error}",
-                parent=self,
-            )
-            self.destroy()
-            return
-        if needs_confirmation:
-            confirmation = simpledialog.askstring(
-                "Подтверждение мастер-пароля",
-                "Введите мастер-пароль ещё раз. Проверка сложности не выполняется.",
-                show="*",
-                parent=self,
-            )
-            if confirmation is None or confirmation != passphrase:
-                messagebox.showerror(
-                    "База данных не открыта",
-                    "Пароли не совпали. Данные не были изменены.",
-                    parent=self,
-                )
-                self.destroy()
-                return
-        try:
-            self.order_store = OrderStore(passphrase=passphrase)
-        except (DataProtectionError, OSError, sqlite3.Error, ValueError) as error:
-            messagebox.showerror(
-                "База данных не открыта",
-                str(error),
-                parent=self,
-            )
-            self.destroy()
-            return
-        finally:
-            passphrase = ""
 
         # Данные заказов и курьеров хранятся локально в SQLite.
         self.orders = []
@@ -149,7 +114,18 @@ class App(ctk.CTk):
         self._orders_table_needs_render = True
         self._order_row_widgets = {}
         self._orders_load_generation = 0
+        self._orders_load_future = None
+        self._order_search_generation = 0
+        self._order_search_future = None
+        self._order_details_generation = 0
+        self._order_details_future = None
         self._table_render_generation = 0
+        self._order_assignment_in_progress = set()
+        self._courier_refresh_generation = 0
+        self._courier_refresh_future = None
+        self._zone_assignments_generation = 0
+        self._zone_assignments_future = None
+        self._search_after_id = None
         self.selected_date = date.today()
         self._calendar_popup = None
         self._calendar_month = self.selected_date.replace(day=1)
@@ -164,6 +140,11 @@ class App(ctk.CTk):
         self.telegram_bot_stop_event = threading.Event()
         self._telegram_restart_generation = 0
         self._background_ui_updates = queue.SimpleQueue()
+        self._background_executor = ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="trava-worker",
+        )
+        self._database_initialization_generation = 0
         self.telegram_bot = None
         self.telegram_thread = None
         self.active_telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -186,11 +167,94 @@ class App(ctk.CTk):
         self.show_page("Заказы")
 
         # Загружаем заказы при запуске
-        self.load_orders()
         self._render_couriers_table()
         self.after(50, self._process_background_ui_updates)
         self.after(24 * 60 * 60 * 1000, self._run_retention_cleanup)
-        self.after(100, self._start_telegram_bot)
+        self.database_status_label.configure(
+            text="Подготовка базы данных...",
+            text_color=SIDEBAR_TEXT_COLOR,
+        )
+        self.database_status_dot.configure(text_color=STATUS_COLOR)
+        self.after(0, lambda: self._initialize_database(passphrase))
+
+    def _run_background_task(self, task, on_success, on_error):
+        future = self._background_executor.submit(task)
+
+        def complete(completed_future):
+            try:
+                result = completed_future.result()
+            except Exception as error:
+                self._background_ui_updates.put(
+                    lambda failure=error: on_error(failure)
+                )
+            else:
+                self._background_ui_updates.put(
+                    lambda value=result: on_success(value)
+                )
+
+        future.add_done_callback(complete)
+        return future
+
+    def _initialize_database(self, passphrase):
+        if self.telegram_stop_event.is_set():
+            return
+        generation = self._database_initialization_generation = (
+            self._database_initialization_generation + 1
+        )
+        self._run_background_task(
+            OrderStore.has_encryption_metadata,
+            lambda has_metadata: self._confirm_database_passphrase(
+                passphrase,
+                has_metadata,
+                generation,
+            ),
+            lambda error: self._database_initialization_failed(error, generation),
+        )
+
+    def _confirm_database_passphrase(self, passphrase, has_metadata, generation):
+        if generation != self._database_initialization_generation:
+            return
+        if not has_metadata:
+            confirmation = simpledialog.askstring(
+                "Подтверждение мастер-пароля",
+                "Введите мастер-пароль ещё раз. Проверка сложности не выполняется.",
+                show="*",
+                parent=self,
+            )
+            if confirmation is None or confirmation != passphrase:
+                messagebox.showerror(
+                    "База данных не открыта",
+                    "Пароли не совпали. Данные не были изменены.",
+                    parent=self,
+                )
+                self._on_close()
+                return
+
+        self._run_background_task(
+            lambda secret=passphrase: OrderStore(passphrase=secret),
+            lambda store: self._database_initialization_succeeded(store, generation),
+            lambda error: self._database_initialization_failed(error, generation),
+        )
+
+    def _database_initialization_succeeded(self, store, generation):
+        if generation != self._database_initialization_generation:
+            return
+        self.order_store = store
+        self.database_error = None
+        self._set_database_status()
+        self.load_orders()
+        self._refresh_zone_assignments()
+        self._start_telegram_bot()
+
+    def _database_initialization_failed(self, error, generation):
+        if generation != self._database_initialization_generation:
+            return
+        messagebox.showerror(
+            "База данных не открыта",
+            str(error),
+            parent=self,
+        )
+        self._on_close()
 
     # ==============================
     # БОКОВОЕ МЕНЮ
@@ -860,6 +924,37 @@ class App(ctk.CTk):
         )
         error_label.grid(row=18, column=0, sticky="w", pady=(0, 6))
 
+        save_button = None
+
+        def save_failed(error):
+            if save_button is not None and save_button.winfo_exists():
+                save_button.configure(state="normal")
+            if isinstance(error, sqlite3.Error):
+                self.database_error = error
+                self._set_database_status(error)
+            if error_label.winfo_exists():
+                error_label.configure(text=str(error))
+
+        def save_succeeded(result):
+            order_id, zone_id, detection_status, address_lookup_error = result
+            if save_button is not None and save_button.winfo_exists():
+                save_button.configure(state="normal")
+            if self._side_panel is form_panel:
+                self._close_side_panel()
+            self.load_orders()
+            if zone_id is None and self.winfo_exists():
+                zone_reason = address_lookup_error or {
+                    "outside": "Адрес не попал ни в одну зону.",
+                    "ambiguous": "Адрес попал на границу или сразу в несколько зон.",
+                    "low_accuracy": "DaData не определила адрес с точностью до дома.",
+                }.get(detection_status, "Зону нужно выбрать вручную.")
+                messagebox.showwarning(
+                    "Зона не определена",
+                    f"Заказ сохранён. {zone_reason} Откройте его двойным щелчком "
+                    "и выберите зону вручную в подробностях.",
+                    parent=self,
+                )
+
         def save_order():
             if self.order_store is None:
                 error_label.configure(
@@ -902,6 +997,19 @@ class App(ctk.CTk):
                     raise ValueError(
                         "Заполните имя получателя, телефон и адрес."
                     )
+                recipient = recipient_entry.get()
+                phone = phone_entry.get()
+                floor = floor_entry.get()
+                apartment = apartment_entry.get()
+                intercom = intercom_entry.get()
+                order_date = self.selected_date
+                comment = comment_entry.get("1.0", "end").strip()
+                store = self.order_store
+            except ValueError as error:
+                error_label.configure(text=str(error))
+                return
+
+            def persist_order():
                 zone_id = None
                 latitude = None
                 longitude = None
@@ -910,7 +1018,7 @@ class App(ctk.CTk):
                 try:
                     address_lookup = resolve_delivery_address(
                         street_address,
-                        self.order_store.detect_delivery_zone,
+                        store.detect_delivery_zone,
                     )
                 except RuntimeError as error:
                     address_lookup_error = str(error)
@@ -920,44 +1028,31 @@ class App(ctk.CTk):
                     longitude = address_lookup.longitude
                     detection_status = address_lookup.zone_detection_status
 
-                order_id = self.order_store.create_order(
-                    recipient=recipient_entry.get(),
-                    phone=phone_entry.get(),
+                order_id = store.create_order(
+                    recipient=recipient,
+                    phone=phone,
                     street_address=street_address,
-                    floor=floor_entry.get(),
-                    apartment=apartment_entry.get(),
-                    intercom=intercom_entry.get(),
-                    order_date=self.selected_date,
+                    floor=floor,
+                    apartment=apartment,
+                    intercom=intercom,
+                    order_date=order_date,
                     delivery_time=delivery_time,
                     delivery_time_end=delivery_time_end,
-                    comment=comment_entry.get("1.0", "end").strip(),
+                    comment=comment,
                     zone_id=zone_id,
                     zone_source="auto" if zone_id is not None else None,
                     zone_detection_status=detection_status,
                     latitude=latitude,
                     longitude=longitude,
                 )
-            except (ValueError, sqlite3.Error) as error:
-                if isinstance(error, sqlite3.Error):
-                    self.database_error = error
-                    self._set_database_status(error)
-                error_label.configure(text=str(error))
-                return
+                return order_id, zone_id, detection_status, address_lookup_error
 
-            self._close_side_panel()
-            self.load_orders()
-            if zone_id is None:
-                zone_reason = address_lookup_error or {
-                    "outside": "Адрес не попал ни в одну зону.",
-                    "ambiguous": "Адрес попал на границу или сразу в несколько зон.",
-                    "low_accuracy": "DaData не определила адрес с точностью до дома.",
-                }.get(detection_status, "Зону нужно выбрать вручную.")
-                messagebox.showwarning(
-                    "Зона не определена",
-                    f"Заказ сохранён. {zone_reason} Откройте его двойным щелчком "
-                    "и выберите зону вручную в подробностях.",
-                    parent=self,
-                )
+            save_button.configure(state="disabled", text="Сохранение...")
+            self._run_background_task(
+                persist_order,
+                save_succeeded,
+                save_failed,
+            )
 
         buttons = ctk.CTkFrame(form, fg_color="transparent")
         buttons.grid(row=19, column=0, sticky="ew", pady=(4, 8))
@@ -971,7 +1066,7 @@ class App(ctk.CTk):
             text_color=TEXT_COLOR,
             command=self._close_side_panel,
         ).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(
+        save_button = ctk.CTkButton(
             buttons,
             text="Сохранить заказ",
             height=38,
@@ -979,7 +1074,8 @@ class App(ctk.CTk):
             hover_color=PRIMARY_HOVER_COLOR,
             text_color=SURFACE_COLOR,
             command=save_order,
-        ).pack(side="right")
+        )
+        save_button.pack(side="right")
         self.after_idle(recipient_entry.focus_set)
 
     # ==============================
@@ -1246,7 +1342,7 @@ class App(ctk.CTk):
             wraplength=800,
         )
         self.settings_status_label.pack(anchor="w", pady=(4, 8))
-        ctk.CTkButton(
+        self.settings_save_button = ctk.CTkButton(
             page,
             text="Сохранить и применить",
             height=40,
@@ -1255,7 +1351,8 @@ class App(ctk.CTk):
             hover_color=PRIMARY_HOVER_COLOR,
             text_color=SURFACE_COLOR,
             command=self._save_settings,
-        ).pack(anchor="w")
+        )
+        self.settings_save_button.pack(anchor="w")
         return page
 
     def _save_settings(self):
@@ -1267,63 +1364,106 @@ class App(ctk.CTk):
             values["FLORIST_TELEGRAM_IDS"] = normalize_florist_telegram_ids(
                 values["FLORIST_TELEGRAM_IDS"]
             )
-            save_app_settings(values)
-        except (OSError, ValueError) as error:
+        except ValueError as error:
             self.settings_status_label.configure(
                 text=f"Не удалось сохранить настройки: {error}",
                 text_color=ERROR_COLOR,
             )
             return
 
-        previous_token = self.active_telegram_token
-        previous_florists = (
-            set(self.telegram_bot.florist_telegram_ids)
-            if self.telegram_bot is not None
-            else set()
-        )
-        for key, value in values.items():
-            os.environ[key] = value
-
-        new_token = values["TELEGRAM_BOT_TOKEN"]
-        new_florists = set(values["FLORIST_TELEGRAM_IDS"].split(",")) - {""}
-        token_changed = new_token != previous_token
-        if self.telegram_bot is not None and new_florists != previous_florists:
-            self.telegram_bot.set_florist_telegram_ids(new_florists)
-        if token_changed:
-            self.active_telegram_token = new_token
-            self._restart_telegram_bot()
-        elif (
-            new_token
-            and (
-                self.telegram_bot is None
-                or self.telegram_thread is None
-                or not self.telegram_thread.is_alive()
+        def failed(error):
+            self.settings_save_button.configure(state="normal")
+            self.settings_status_label.configure(
+                text=f"Не удалось сохранить настройки: {error}",
+                text_color=ERROR_COLOR,
             )
-        ):
-            self._restart_telegram_bot()
 
-        self.settings_status_label.configure(
-            text="Настройки сохранены и применены.",
-            text_color=SUCCESS_COLOR,
+        def succeeded(_result):
+            self.settings_save_button.configure(state="normal")
+            previous_token = self.active_telegram_token
+            previous_florists = (
+                set(self.telegram_bot.florist_telegram_ids)
+                if self.telegram_bot is not None
+                else set()
+            )
+            for key, value in values.items():
+                os.environ[key] = value
+
+            new_token = values["TELEGRAM_BOT_TOKEN"]
+            new_florists = set(values["FLORIST_TELEGRAM_IDS"].split(",")) - {""}
+            token_changed = new_token != previous_token
+            if self.telegram_bot is not None and new_florists != previous_florists:
+                self.telegram_bot.set_florist_telegram_ids(new_florists)
+            if token_changed:
+                self.active_telegram_token = new_token
+                self._restart_telegram_bot()
+            elif (
+                new_token
+                and (
+                    self.telegram_bot is None
+                    or self.telegram_thread is None
+                    or not self.telegram_thread.is_alive()
+                )
+            ):
+                self._restart_telegram_bot()
+
+            self.settings_status_label.configure(
+                text="Настройки сохранены и применены.",
+                text_color=SUCCESS_COLOR,
+            )
+
+        self.settings_save_button.configure(state="disabled")
+        self._run_background_task(
+            lambda: save_app_settings(values),
+            succeeded,
+            failed,
         )
 
     def _refresh_zone_assignments(self):
         if self.order_store is None:
             return
-        try:
-            self.couriers = self.order_store.list_couriers(include_archived=True)
-            zones = self.order_store.list_delivery_zones_with_couriers()
-        except sqlite3.Error as error:
+        self._zone_assignments_generation += 1
+        generation = self._zone_assignments_generation
+        previous_load = self._zone_assignments_future
+        if previous_load is not None:
+            previous_load.cancel()
+        store = self.order_store
+
+        def load():
+            return (
+                store.list_couriers(include_archived=True),
+                store.list_delivery_zones_with_couriers(),
+            )
+
+        self._zone_assignments_future = self._run_background_task(
+            load,
+            lambda result: self._apply_zone_assignments(result, generation),
+            lambda error: self._show_zone_assignment_error(error, generation),
+        )
+
+    def _apply_zone_assignments(self, result, generation=None):
+        if (
+            generation is not None
+            and generation != self._zone_assignments_generation
+        ):
+            return
+        self.couriers, zones = result
+        self._render_zone_assignments(zones)
+
+    def _show_zone_assignment_error(self, error, generation=None):
+        if (
+            generation is not None
+            and generation != self._zone_assignments_generation
+        ):
+            return
+        if isinstance(error, sqlite3.Error):
             self.database_error = error
             self._set_database_status(error)
-            messagebox.showerror(
-                "Не удалось загрузить распределение зон",
-                str(error),
-                parent=self,
-            )
-            return
-
-        self._render_zone_assignments(zones)
+        messagebox.showerror(
+            "Не удалось загрузить распределение зон",
+            str(error),
+            parent=self,
+        )
 
     def _render_zone_assignments(self, zones):
         for child in self.zone_assignments_frame.winfo_children():
@@ -1450,9 +1590,10 @@ class App(ctk.CTk):
                 for courier_id, variable in courier_checks.items()
                 if variable.get()
             ]
-            try:
-                self.order_store.set_zone_couriers(zone_id, courier_ids)
-            except (ValueError, sqlite3.Error) as error:
+
+            def failed(error):
+                if save_button.winfo_exists():
+                    save_button.configure(state="normal", text="Сохранить курьеров зоны")
                 if isinstance(error, sqlite3.Error):
                     self.database_error = error
                     self._set_database_status(error)
@@ -1461,13 +1602,24 @@ class App(ctk.CTk):
                     str(error),
                     parent=self,
                 )
-                return
 
-            self._close_side_panel()
-            self._refresh_zone_assignments()
-            self.load_orders()
+            def succeeded(_result):
+                if save_button.winfo_exists():
+                    save_button.configure(state="normal", text="Сохранить курьеров зоны")
+                if self._side_panel is panel:
+                    self._close_side_panel()
+                self._refresh_zone_assignments()
+                self.load_orders()
 
-        ctk.CTkButton(
+            store = self.order_store
+            save_button.configure(state="disabled", text="Сохранение...")
+            self._run_background_task(
+                lambda: store.set_zone_couriers(zone_id, courier_ids),
+                succeeded,
+                failed,
+            )
+
+        save_button = ctk.CTkButton(
             panel,
             text="Сохранить курьеров зоны",
             height=38,
@@ -1475,7 +1627,8 @@ class App(ctk.CTk):
             hover_color=PRIMARY_HOVER_COLOR,
             text_color=SURFACE_COLOR,
             command=save_assignment,
-        ).pack(fill="x")
+        )
+        save_button.pack(fill="x")
 
     def _open_zone_map(self, zone_id: int | None = None):
         if self.order_store is None:
@@ -1500,13 +1653,24 @@ class App(ctk.CTk):
             if zone_id is not None
             else self.zone_map_server.url
         )
-        if not webbrowser.open(map_url):
+
+        def browser_failed(error):
             messagebox.showerror(
                 "Не удалось открыть карту зон",
-                "Не удалось открыть браузер. Откройте ссылку вручную:\n"
+                f"Не удалось открыть браузер: {error}\nОткройте ссылку вручную:\n"
                 f"{map_url}",
                 parent=self,
             )
+
+        def browser_opened(opened):
+            if not opened:
+                browser_failed("система не подтвердила запуск браузера")
+
+        self._run_background_task(
+            lambda: webbrowser.open(map_url),
+            browser_opened,
+            browser_failed,
+        )
 
     # ==============================
     # ПЕРЕКЛЮЧЕНИЕ СТРАНИЦ
@@ -1587,19 +1751,21 @@ class App(ctk.CTk):
             )
             return
 
-        threading.Thread(
-            target=self._load_orders_in_background,
-            args=(selected_day, generation),
-            name=f"orders-loader-{generation}",
-            daemon=True,
-        ).start()
+        previous_load = getattr(self, "_orders_load_future", None)
+        if previous_load is not None:
+            previous_load.cancel()
+        self._orders_load_future = self._background_executor.submit(
+            self._load_orders_in_background,
+            selected_day,
+            generation,
+        )
 
     def _load_orders_in_background(self, selected_day, generation):
         try:
             orders = self.order_store.list_orders(selected_day)
             order_counts = self.order_store.get_order_counts(selected_day)
             couriers = self.order_store.list_couriers(include_archived=True)
-        except (OSError, sqlite3.Error) as error:
+        except (DataProtectionError, OSError, sqlite3.Error, ValueError) as error:
             self._background_ui_updates.put(
                 lambda token=generation, load_error=error: (
                     self._show_order_load_error(token, load_error)
@@ -1664,11 +1830,47 @@ class App(ctk.CTk):
         )
 
     def _search_orders(self, _event=None):
-        matching_orders = filter_orders(
-            self.orders,
-            self.order_search_entry.get(),
+        if _event is not None:
+            if self._search_after_id is not None:
+                self.after_cancel(self._search_after_id)
+            self._search_after_id = self.after(
+                120,
+                self._run_order_search,
+            )
+            return
+        if self._search_after_id is not None:
+            self.after_cancel(self._search_after_id)
+            self._search_after_id = None
+        self._run_order_search()
+
+    def _run_order_search(self):
+        self._search_after_id = None
+        self._order_search_generation += 1
+        generation = self._order_search_generation
+        previous_search = getattr(self, "_order_search_future", None)
+        if previous_search is not None:
+            previous_search.cancel()
+        query = self.order_search_entry.get()
+        orders = tuple(self.orders)
+
+        def apply_results(rows):
+            if generation == self._order_search_generation:
+                self._render_orders_table(rows)
+
+        def search_failed(error):
+            if generation != self._order_search_generation:
+                return
+            logging.error("Could not search orders: %s", error)
+            self._show_orders_state(
+                f"Не удалось выполнить поиск заказов: {error}",
+                text_color=ERROR_COLOR,
+            )
+
+        self._order_search_future = self._run_background_task(
+            lambda: prepare_orders(filter_orders(orders, query)),
+            apply_results,
+            search_failed,
         )
-        self._render_orders_table(prepare_orders(matching_orders))
 
     def _clear_order_search(self):
         self.order_search_entry.delete(0, "end")
@@ -1963,6 +2165,12 @@ class App(ctk.CTk):
         self._orders_table_needs_render = True
 
     def _render_orders_table(self, rows: list[OrderTableRow]):
+        self._table_render_generation += 1
+        generation = self._table_render_generation
+        more_button = getattr(self, "_orders_more_button", None)
+        if more_button is not None and more_button.winfo_exists():
+            more_button.destroy()
+        self._orders_more_button = None
         if not rows:
             if self.order_search_entry.get().strip() and self.orders:
                 message = "По запросу ничего не найдено."
@@ -1971,8 +2179,6 @@ class App(ctk.CTk):
             self._show_orders_state(message)
             return
 
-        self._table_render_generation += 1
-        generation = self._table_render_generation
         orders_by_id = {str(item.get("id")): item for item in self.orders}
         active_order_ids = set(orders_by_id)
         for order_id in tuple(self._order_row_widgets):
@@ -1982,12 +2188,13 @@ class App(ctk.CTk):
 
         self.orders_state_label.place_forget()
         self.orders_scrollable_frame.place(relwidth=1, relheight=1)
+        render_limit = {"count": min(100, len(rows))}
 
         def render_batch(start_index):
             if generation != self._table_render_generation:
                 return
 
-            end_index = min(start_index + 10, len(rows))
+            end_index = min(start_index + 4, render_limit["count"])
             for row_index in range(start_index, end_index):
                 order = rows[row_index]
                 order_id = order.order_id or f"row:{row_index}"
@@ -2029,7 +2236,35 @@ class App(ctk.CTk):
                 row_frame.pack(fill="x", padx=2, pady=2)
 
             if end_index < len(rows):
-                self.after(1, lambda next_index=end_index: render_batch(next_index))
+                if end_index < render_limit["count"]:
+                    self.after(
+                        1,
+                        lambda next_index=end_index: render_batch(next_index),
+                    )
+                else:
+                    self._orders_table_needs_render = False
+                    remaining = len(rows) - render_limit["count"]
+
+                    def show_more():
+                        self._orders_more_button.destroy()
+                        self._orders_more_button = None
+                        next_index = render_limit["count"]
+                        render_limit["count"] = min(
+                            next_index + 100,
+                            len(rows),
+                        )
+                        render_batch(next_index)
+
+                    self._orders_more_button = ctk.CTkButton(
+                        self.orders_rows_frame,
+                        text=f"Показать ещё ({remaining})",
+                        height=36,
+                        fg_color="#E8ECE8",
+                        hover_color="#DCE3DC",
+                        text_color=TEXT_COLOR,
+                        command=show_more,
+                    )
+                    self._orders_more_button.pack(fill="x", padx=8, pady=8)
             else:
                 self._orders_table_needs_render = False
 
@@ -2187,13 +2422,17 @@ class App(ctk.CTk):
                 parent=self,
             )
             return
-        try:
-            courier_changed = self.order_store.update_order_assignment(
-                int(order["id"]),
-                courier_phone,
-                int(order["zone_id"]) if order["zone_id"] is not None else None,
-            )
-        except (ValueError, LookupError, sqlite3.Error) as error:
+        order_id = int(order["id"])
+        in_progress = getattr(self, "_order_assignment_in_progress", set())
+        if order_id in in_progress:
+            return
+        self._order_assignment_in_progress = in_progress
+        in_progress.add(order_id)
+        store = self.order_store
+        zone_id = int(order["zone_id"]) if order["zone_id"] is not None else None
+
+        def failed(error):
+            in_progress.discard(order_id)
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
@@ -2203,11 +2442,18 @@ class App(ctk.CTk):
                 parent=self,
             )
             self.load_orders()
-            return
 
-        self.load_orders()
-        if courier_changed and courier_phone is not None:
-            self._notify_courier_order_assignment(int(order["id"]))
+        def succeeded(courier_changed):
+            in_progress.discard(order_id)
+            self.load_orders()
+            if courier_changed and courier_phone is not None:
+                self._notify_courier_order_assignment(order_id)
+
+        self._run_background_task(
+            lambda: store.update_order_assignment(order_id, courier_phone, zone_id),
+            succeeded,
+            failed,
+        )
 
     def _open_order_details(self, order_id):
         if order_id is None:
@@ -2219,15 +2465,39 @@ class App(ctk.CTk):
                 parent=self,
             )
             return
-        try:
-            order = self.order_store.get_order(int(order_id))
-            zones = self.order_store.list_delivery_zones()
-            couriers = self.order_store.list_couriers(include_archived=True)
-        except sqlite3.Error as error:
+
+        store = self.order_store
+        self._order_details_generation += 1
+        generation = self._order_details_generation
+        if self._order_details_future is not None:
+            self._order_details_future.cancel()
+
+        def loaded(result):
+            if generation == self._order_details_generation:
+                self._render_order_details(order_id, result)
+
+        def failed(error):
+            if generation == self._order_details_generation:
+                self._show_order_details_error(error)
+
+        self._order_details_future = self._run_background_task(
+            lambda: (
+                store.get_order(int(order_id)),
+                store.list_delivery_zones(),
+                store.list_couriers(include_archived=True),
+            ),
+            loaded,
+            failed,
+        )
+
+    def _show_order_details_error(self, error):
+        if isinstance(error, sqlite3.Error):
             self.database_error = error
             self._set_database_status(error)
-            messagebox.showerror("Не удалось открыть заказ", str(error), parent=self)
-            return
+        messagebox.showerror("Не удалось открыть заказ", str(error), parent=self)
+
+    def _render_order_details(self, order_id, result):
+        order, zones, couriers = result
         if order is None:
             messagebox.showerror(
                 "Заказ не найден",
@@ -2520,6 +2790,8 @@ class App(ctk.CTk):
         buttons = ctk.CTkFrame(details, fg_color="transparent")
         buttons.grid(row=30, column=0, sticky="ew", pady=(10, 8))
 
+        details_save_button = None
+
         def save_details():
             try:
                 try:
@@ -2532,22 +2804,31 @@ class App(ctk.CTk):
                         "Укажите дату в формате ДД.ММ.ГГГГ."
                     ) from error
                 courier_phone = courier_options[courier_menu.get()]
-                courier_changed = self.order_store.update_order(
-                    int(order_id),
-                    recipient=recipient_entry.get(),
-                    phone=phone_entry.get(),
-                    street_address=address_entry.get(),
-                    floor=floor_entry.get(),
-                    apartment=apartment_entry.get(),
-                    intercom=intercom_entry.get(),
-                    order_date=order_date_value,
-                    delivery_time=get_delivery_time(),
-                    delivery_time_end=get_delivery_time_end(),
-                    comment=comment_entry.get("1.0", "end"),
-                    courier_phone=courier_phone,
-                    zone_id=zone_options[zone_menu.get()],
+                order_values = {
+                    "recipient": recipient_entry.get(),
+                    "phone": phone_entry.get(),
+                    "street_address": address_entry.get(),
+                    "floor": floor_entry.get(),
+                    "apartment": apartment_entry.get(),
+                    "intercom": intercom_entry.get(),
+                    "order_date": order_date_value,
+                    "delivery_time": get_delivery_time(),
+                    "delivery_time_end": get_delivery_time_end(),
+                    "comment": comment_entry.get("1.0", "end"),
+                    "courier_phone": courier_phone,
+                    "zone_id": zone_options[zone_menu.get()],
+                }
+            except ValueError as error:
+                messagebox.showerror(
+                    "Не удалось сохранить заказ",
+                    str(error),
+                    parent=self,
                 )
-            except (ValueError, LookupError, sqlite3.Error) as error:
+                return
+
+            def save_failed(error):
+                if details_save_button is not None and details_save_button.winfo_exists():
+                    details_save_button.configure(state="normal", text="Сохранить изменения")
                 if isinstance(error, sqlite3.Error):
                     self.database_error = error
                     self._set_database_status(error)
@@ -2556,11 +2837,23 @@ class App(ctk.CTk):
                     str(error),
                     parent=self,
                 )
-                return
-            self._close_side_panel()
-            self.load_orders()
-            if courier_changed and courier_phone is not None:
-                self._notify_courier_order_assignment(int(order_id))
+
+            def save_succeeded(courier_changed):
+                if details_save_button is not None and details_save_button.winfo_exists():
+                    details_save_button.configure(state="normal", text="Сохранить изменения")
+                if self._side_panel is details_panel:
+                    self._close_side_panel()
+                self.load_orders()
+                if courier_changed and courier_phone is not None:
+                    self._notify_courier_order_assignment(int(order_id))
+
+            store = self.order_store
+            details_save_button.configure(state="disabled", text="Сохранение...")
+            self._run_background_task(
+                lambda: store.update_order(int(order_id), **order_values),
+                save_succeeded,
+                save_failed,
+            )
 
         ctk.CTkButton(
             buttons,
@@ -2572,7 +2865,7 @@ class App(ctk.CTk):
             text_color=TEXT_COLOR,
             command=self._close_side_panel,
         ).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(
+        details_save_button = ctk.CTkButton(
             buttons,
             text="Сохранить изменения",
             height=38,
@@ -2580,7 +2873,8 @@ class App(ctk.CTk):
             hover_color=PRIMARY_HOVER_COLOR,
             text_color=SURFACE_COLOR,
             command=save_details,
-        ).pack(side="right")
+        )
+        details_save_button.pack(side="right")
         ctk.CTkButton(
             buttons,
             text="Удалить заказ",
@@ -2596,12 +2890,22 @@ class App(ctk.CTk):
         ).pack(side="left")
 
     def _open_navigation_link(self, url):
-        if not webbrowser.open(url):
+        def failed(error):
             messagebox.showerror(
                 "Не удалось открыть навигатор",
-                f"Откройте ссылку вручную:\n{url}",
+                f"Не удалось открыть браузер: {error}\nОткройте ссылку вручную:\n{url}",
                 parent=self,
             )
+
+        def opened(success):
+            if not success:
+                failed("система не подтвердила запуск браузера")
+
+        self._run_background_task(
+            lambda: webbrowser.open(url),
+            opened,
+            failed,
+        )
 
     def _notify_courier_order_assignment(self, order_id):
         if self.telegram_bot is None:
@@ -2633,7 +2937,7 @@ class App(ctk.CTk):
                     order_id,
                 )
 
-        threading.Thread(target=send_notification, daemon=True).start()
+        self._background_executor.submit(send_notification)
 
     def _delete_order_permanently(self, order_id, order_no):
         if self.order_store is None:
@@ -2653,9 +2957,10 @@ class App(ctk.CTk):
         ):
             return
 
-        try:
-            self.order_store.delete_order(order_id)
-        except (ValueError, LookupError, sqlite3.Error) as error:
+        store = self.order_store
+        panel = self._side_panel
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
@@ -2664,10 +2969,17 @@ class App(ctk.CTk):
                 str(error),
                 parent=self,
             )
-            return
 
-        self._close_side_panel()
-        self.load_orders()
+        def succeeded(_result):
+            if self._side_panel is panel and panel is not None:
+                self._close_side_panel()
+            self.load_orders()
+
+        self._run_background_task(
+            lambda: store.delete_order(order_id),
+            succeeded,
+            failed,
+        )
 
     def _add_courier(self):
         if self.order_store is None:
@@ -2677,22 +2989,26 @@ class App(ctk.CTk):
                 parent=self,
             )
             return
-        try:
-            self.order_store.add_courier(
-                self.courier_name_entry.get(),
-                self.courier_phone_entry.get(),
-            )
-        except (ValueError, sqlite3.Error) as error:
+        name = self.courier_name_entry.get()
+        phone = self.courier_phone_entry.get()
+        store = self.order_store
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
             messagebox.showerror("Не удалось добавить курьера", str(error), parent=self)
-            return
 
-        self.courier_name_entry.delete(0, "end")
-        self.courier_phone_entry.delete(0, "end")
-        self.load_orders()
-        self._render_couriers_table()
+        def succeeded(_result):
+            self.courier_name_entry.delete(0, "end")
+            self.courier_phone_entry.delete(0, "end")
+            self.load_orders()
+
+        self._run_background_task(
+            lambda: store.add_courier(name, phone),
+            succeeded,
+            failed,
+        )
 
     def _archive_courier(self, courier_id, courier_name):
         if self.order_store is None:
@@ -2713,9 +3029,9 @@ class App(ctk.CTk):
         ):
             return
 
-        try:
-            self.order_store.archive_courier(courier_id)
-        except (ValueError, LookupError, sqlite3.Error) as error:
+        store = self.order_store
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
@@ -2724,9 +3040,12 @@ class App(ctk.CTk):
                 str(error),
                 parent=self,
             )
-            return
 
-        self._refresh_courier_views()
+        self._run_background_task(
+            lambda: store.archive_courier(courier_id),
+            lambda _result: self._refresh_courier_views(),
+            failed,
+        )
 
     def _restore_courier(self, courier_id):
         if self.order_store is None:
@@ -2737,9 +3056,9 @@ class App(ctk.CTk):
             )
             return
 
-        try:
-            self.order_store.restore_courier(courier_id)
-        except (ValueError, LookupError, sqlite3.Error) as error:
+        store = self.order_store
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
@@ -2748,9 +3067,12 @@ class App(ctk.CTk):
                 str(error),
                 parent=self,
             )
-            return
 
-        self._refresh_courier_views()
+        self._run_background_task(
+            lambda: store.restore_courier(courier_id),
+            lambda _result: self._refresh_courier_views(),
+            failed,
+        )
 
     def _delete_courier_permanently(self, courier_id, courier_name):
         if self.order_store is None:
@@ -2774,9 +3096,9 @@ class App(ctk.CTk):
         ):
             return
 
-        try:
-            self.order_store.delete_courier(courier_id)
-        except (ValueError, LookupError, sqlite3.Error) as error:
+        store = self.order_store
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
@@ -2785,13 +3107,15 @@ class App(ctk.CTk):
                 str(error),
                 parent=self,
             )
-            return
 
-        self._refresh_courier_views()
+        self._run_background_task(
+            lambda: store.delete_courier(courier_id),
+            lambda _result: self._refresh_courier_views(),
+            failed,
+        )
 
     def _refresh_courier_views(self):
         self.load_orders()
-        self._refresh_couriers()
         self._refresh_zone_assignments()
 
     def _render_couriers_table(self):
@@ -2958,6 +3282,11 @@ class App(ctk.CTk):
 
         history_orders: list[dict[str, object]] = []
         payment_entries: dict[int, ctk.CTkEntry] = {}
+        history_load_generation = 0
+        history_render_generation = 0
+        history_save_in_progress = False
+        history_load_in_progress = False
+        history_load_future = None
         totals_label = ctk.CTkLabel(
             controls,
             text="",
@@ -3049,117 +3378,203 @@ class App(ctk.CTk):
             )
 
         def render_history():
-            for child in history_frame.winfo_children():
-                child.destroy()
+            nonlocal history_render_generation
+            history_render_generation += 1
+            generation = history_render_generation
+            old_children = history_frame.winfo_children()
             payment_entries.clear()
 
             if not history_orders:
-                ctk.CTkLabel(
-                    history_frame,
-                    text="За выбранную дату доставленных заказов нет.",
-                    font=ctk.CTkFont(size=14),
-                    text_color=MUTED_COLOR,
-                ).pack(pady=24)
-                update_totals()
+                def clear_empty_history(start_index):
+                    if generation != history_render_generation:
+                        return
+                    end_index = min(start_index + 20, len(old_children))
+                    for child in old_children[start_index:end_index]:
+                        child.destroy()
+                    if end_index < len(old_children):
+                        self.after(
+                            1,
+                            lambda next_index=end_index: clear_empty_history(
+                                next_index
+                            ),
+                        )
+                    elif history_frame.winfo_exists():
+                        ctk.CTkLabel(
+                            history_frame,
+                            text="За выбранную дату доставленных заказов нет.",
+                            font=ctk.CTkFont(size=14),
+                            text_color=MUTED_COLOR,
+                        ).pack(pady=24)
+                        update_totals()
+
+                clear_empty_history(0)
                 return
 
-            for row_index, order in enumerate(history_orders):
-                row = ctk.CTkFrame(
-                    history_frame,
-                    fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR,
-                    corner_radius=8,
-                )
-                row.pack(fill="x", padx=4, pady=3)
-                for column, weight in enumerate(column_weights):
-                    row.grid_columnconfigure(
-                        column,
-                        weight=int(weight * 10),
-                        uniform="history_columns",
+            def destroy_batch(start_index):
+                if generation != history_render_generation:
+                    return
+                end_index = min(start_index + 20, len(old_children))
+                for child in old_children[start_index:end_index]:
+                    child.destroy()
+                if end_index < len(old_children):
+                    self.after(
+                        1,
+                        lambda next_index=end_index: destroy_batch(next_index),
                     )
+                else:
+                    render_batch(0)
 
-                for column, value in enumerate(
-                    (
-                        order["order_no"],
-                        order["recipient"],
-                        order["street_address"],
-                    )
+            def render_batch(start_index):
+                if (
+                    generation != history_render_generation
+                    or not history_frame.winfo_exists()
                 ):
-                    ctk.CTkLabel(
-                        row,
-                        text=str(value or "—"),
-                        font=ctk.CTkFont(size=12),
-                        text_color=TEXT_COLOR,
-                        anchor="w",
-                        justify="left",
-                        wraplength=250 if column == 2 else 160,
-                    ).grid(
-                        row=0,
-                        column=column,
-                        sticky="ew",
-                        padx=10,
-                        pady=10,
+                    return
+                end_index = min(start_index + 4, len(history_orders))
+                for row_index in range(start_index, end_index):
+                    order = history_orders[row_index]
+                    row = ctk.CTkFrame(
+                        history_frame,
+                        fg_color="#FAFCFA" if row_index % 2 == 0 else SURFACE_COLOR,
+                        corner_radius=8,
                     )
+                    row.pack(fill="x", padx=4, pady=3)
+                    for column, weight in enumerate(column_weights):
+                        row.grid_columnconfigure(
+                            column,
+                            weight=int(weight * 10),
+                            uniform="history_columns",
+                        )
 
-                order_id = int(order["id"])
-                amount_entry = ctk.CTkEntry(
-                    row,
-                    width=110,
-                    height=32,
-                    placeholder_text="Например, 250",
-                )
-                amount_entry.insert(
-                    0,
-                    self._format_payment_amount(order["delivery_fee_kopecks"]),
-                )
-                amount_entry.bind("<KeyRelease>", update_totals)
-                amount_entry.grid(
-                    row=0,
-                    column=3,
-                    sticky="ew",
-                    padx=8,
-                    pady=6,
-                )
-                payment_entries[order_id] = amount_entry
+                    for column, value in enumerate(
+                        (
+                            order["order_no"],
+                            order["recipient"],
+                            order["street_address"],
+                        )
+                    ):
+                        ctk.CTkLabel(
+                            row,
+                            text=str(value or "—"),
+                            font=ctk.CTkFont(size=12),
+                            text_color=TEXT_COLOR,
+                            anchor="w",
+                            justify="left",
+                            wraplength=250 if column == 2 else 160,
+                        ).grid(
+                            row=0,
+                            column=column,
+                            sticky="ew",
+                            padx=10,
+                            pady=10,
+                        )
 
-                is_paid = bool(order["is_paid"])
-                ctk.CTkButton(
-                    row,
-                    text="Оплачено" if is_paid else "Не оплачено",
-                    height=32,
-                    fg_color=PRIMARY_COLOR if is_paid else "#B38732",
-                    hover_color=PRIMARY_HOVER_COLOR if is_paid else "#956F28",
-                    text_color=SURFACE_COLOR,
-                    command=lambda item_id=order_id, paid=not is_paid: (
-                        toggle_payment_status(item_id, paid)
-                    ),
-                ).grid(row=0, column=4, sticky="ew", padx=8, pady=6)
+                    order_id = int(order["id"])
+                    amount_entry = ctk.CTkEntry(
+                        row,
+                        width=110,
+                        height=32,
+                        placeholder_text="Например, 250",
+                    )
+                    amount_entry.insert(
+                        0,
+                        self._format_payment_amount(
+                            order["delivery_fee_kopecks"]
+                        ),
+                    )
+                    amount_entry.bind("<KeyRelease>", update_totals)
+                    amount_entry.grid(
+                        row=0,
+                        column=3,
+                        sticky="ew",
+                        padx=8,
+                        pady=6,
+                    )
+                    payment_entries[order_id] = amount_entry
 
-            update_totals()
+                    is_paid = bool(order["is_paid"])
+                    ctk.CTkButton(
+                        row,
+                        text="Оплачено" if is_paid else "Не оплачено",
+                        height=32,
+                        fg_color=PRIMARY_COLOR if is_paid else "#B38732",
+                        hover_color=PRIMARY_HOVER_COLOR if is_paid else "#956F28",
+                        text_color=SURFACE_COLOR,
+                        command=lambda item_id=order_id, paid=not is_paid: (
+                            toggle_payment_status(item_id, paid)
+                        ),
+                    ).grid(row=0, column=4, sticky="ew", padx=8, pady=6)
+
+                if end_index < len(history_orders):
+                    self.after(
+                        1,
+                        lambda next_index=end_index: render_batch(next_index),
+                    )
+                else:
+                    update_totals()
+
+            destroy_batch(0)
 
         def load_history(target_day: date):
-            nonlocal selected_day, history_orders
-            try:
-                history_orders = self.order_store.list_courier_delivery_history(
-                    courier_id,
-                    target_day,
-                )
-            except (OSError, sqlite3.Error) as error:
-                self.database_error = error
-                self._set_database_status(error)
+            nonlocal history_load_generation, history_render_generation
+            nonlocal history_load_future, history_load_in_progress
+            history_load_generation += 1
+            history_render_generation += 1
+            generation = history_load_generation
+            history_load_in_progress = True
+            if history_load_future is not None:
+                history_load_future.cancel()
+            store = self.order_store
+
+            def loaded(orders):
+                nonlocal selected_day, history_orders, history_load_in_progress
+                if (
+                    generation != history_load_generation
+                    or not panel_content.winfo_exists()
+                ):
+                    return
+                history_load_in_progress = False
+                selected_day = target_day
+                history_orders = orders
+                date_entry.delete(0, "end")
+                date_entry.insert(0, selected_day.strftime("%d.%m.%Y"))
+                feedback_label.configure(text="")
+                render_history()
+
+            def failed(error):
+                nonlocal history_load_in_progress
+                if generation != history_load_generation:
+                    return
+                history_load_in_progress = False
+                if isinstance(error, sqlite3.Error):
+                    self.database_error = error
+                    self._set_database_status(error)
                 messagebox.showerror(
                     "Не удалось загрузить историю",
                     str(error),
                     parent=self,
                 )
+
+            history_load_future = self._run_background_task(
+                lambda: store.list_courier_delivery_history(courier_id, target_day),
+                loaded,
+                failed,
+            )
+
+        def save_amounts(*, reload: bool = True, on_saved=None):
+            nonlocal history_save_in_progress
+            if history_save_in_progress:
+                feedback_label.configure(
+                    text="Сохранение уже выполняется",
+                    text_color=MUTED_COLOR,
+                )
                 return
-
-            selected_day = target_day
-            date_entry.delete(0, "end")
-            date_entry.insert(0, selected_day.strftime("%d.%m.%Y"))
-            feedback_label.configure(text="")
-            render_history()
-
-        def save_amounts(*, reload: bool = True) -> bool:
+            if history_load_in_progress:
+                feedback_label.configure(
+                    text="Дождитесь загрузки истории",
+                    text_color=MUTED_COLOR,
+                )
+                return
             amounts: dict[int, int | None] = {}
             try:
                 for order in history_orders:
@@ -3167,12 +3582,21 @@ class App(ctk.CTk):
                     amounts[order_id] = self._parse_payment_amount(
                         payment_entries[order_id].get()
                     )
-                self.order_store.save_courier_delivery_amounts(
-                    courier_id,
-                    selected_day,
-                    amounts,
+            except ValueError as error:
+                messagebox.showerror(
+                    "Не удалось сохранить суммы",
+                    str(error),
+                    parent=self,
                 )
-            except (ValueError, sqlite3.Error) as error:
+                return
+
+            history_save_in_progress = True
+            store = self.order_store
+            target_day = selected_day
+
+            def failed(error):
+                nonlocal history_save_in_progress
+                history_save_in_progress = False
                 if isinstance(error, sqlite3.Error):
                     self.database_error = error
                     self._set_database_status(error)
@@ -3181,40 +3605,60 @@ class App(ctk.CTk):
                     str(error),
                     parent=self,
                 )
-                return False
 
-            for order in history_orders:
-                order["delivery_fee_kopecks"] = amounts[int(order["id"])]
-            update_totals()
-            if reload:
-                load_history(selected_day)
-            else:
-                feedback_label.configure(
-                    text="Суммы сохранены",
-                    text_color=SUCCESS_COLOR,
-                )
-            return True
+            def succeeded(_result):
+                nonlocal history_save_in_progress
+                history_save_in_progress = False
+                if not panel_content.winfo_exists():
+                    return
+                for order in history_orders:
+                    order["delivery_fee_kopecks"] = amounts[int(order["id"])]
+                update_totals()
+                if on_saved is not None:
+                    on_saved()
+                elif reload:
+                    load_history(target_day)
+                else:
+                    feedback_label.configure(
+                        text="Суммы сохранены",
+                        text_color=SUCCESS_COLOR,
+                    )
+
+            self._run_background_task(
+                lambda: store.save_courier_delivery_amounts(
+                    courier_id,
+                    target_day,
+                    amounts,
+                ),
+                succeeded,
+                failed,
+            )
 
         def toggle_payment_status(order_id: int, is_paid: bool):
-            if not save_amounts(reload=False):
-                return
-            try:
-                self.order_store.set_courier_delivery_paid(
-                    order_id,
-                    courier_id,
-                    is_paid,
+            def set_paid():
+                store = self.order_store
+
+                def failed(error):
+                    if isinstance(error, sqlite3.Error):
+                        self.database_error = error
+                        self._set_database_status(error)
+                    messagebox.showerror(
+                        "Не удалось изменить оплату",
+                        str(error),
+                        parent=self,
+                    )
+
+                self._run_background_task(
+                    lambda: store.set_courier_delivery_paid(
+                        order_id,
+                        courier_id,
+                        is_paid,
+                    ),
+                    lambda _result: load_history(selected_day),
+                    failed,
                 )
-            except (ValueError, LookupError, sqlite3.Error) as error:
-                if isinstance(error, sqlite3.Error):
-                    self.database_error = error
-                    self._set_database_status(error)
-                messagebox.showerror(
-                    "Не удалось изменить оплату",
-                    str(error),
-                    parent=self,
-                )
-                return
-            load_history(selected_day)
+
+            save_amounts(reload=False, on_saved=set_paid)
 
         def show_selected_date(_event=None):
             try:
@@ -3229,9 +3673,10 @@ class App(ctk.CTk):
                     parent=self,
                 )
                 return
-            if not save_amounts(reload=False):
-                return
-            load_history(target_day)
+            save_amounts(
+                reload=False,
+                on_saved=lambda: load_history(target_day),
+            )
 
         ctk.CTkButton(
             controls,
@@ -3272,24 +3717,30 @@ class App(ctk.CTk):
                 parent=self,
             )
             return
-        try:
-            code = self.order_store.create_telegram_link_code(courier_id)
-        except (LookupError, sqlite3.Error) as error:
+
+        def failed(error):
             if isinstance(error, sqlite3.Error):
                 self.database_error = error
                 self._set_database_status(error)
             messagebox.showerror("Не удалось создать код", str(error), parent=self)
-            return
 
-        messagebox.showinfo(
-            "Подключение Telegram",
-            "Передайте курьеру эту инструкцию:\n\n"
-            f"1. Откройте Telegram-бота {self.telegram_username or 'доставки'}.\n"
-            "2. Отправьте команду /start.\n"
-            "3. Когда бот попросит код, отправьте:\n"
-            f"{code}\n\n"
-            "Код состоит из 6 цифр, одноразовый и действует 15 минут.",
-            parent=self,
+        def succeeded(code):
+            messagebox.showinfo(
+                "Подключение Telegram",
+                "Передайте курьеру эту инструкцию:\n\n"
+                f"1. Откройте Telegram-бота {self.telegram_username or 'доставки'}.\n"
+                "2. Отправьте команду /start.\n"
+                "3. Когда бот попросит код, отправьте:\n"
+                f"{code}\n\n"
+                "Код состоит из 6 цифр, одноразовый и действует 15 минут.",
+                parent=self,
+            )
+
+        store = self.order_store
+        self._run_background_task(
+            lambda: store.create_telegram_link_code(courier_id),
+            succeeded,
+            failed,
         )
 
     def _start_telegram_bot(self):
@@ -3406,24 +3857,48 @@ class App(ctk.CTk):
         if self.telegram_stop_event.is_set():
             return
 
-        self.after(50, self._process_background_ui_updates)
-        while True:
+        self.after(30, self._process_background_ui_updates)
+        deadline = time.monotonic() + 0.008
+        processed = 0
+        while processed < 100 and time.monotonic() < deadline:
             try:
                 update = self._background_ui_updates.get_nowait()
             except queue.Empty:
                 break
             update()
+            processed += 1
 
     def _refresh_couriers(self):
         if self.order_store is None:
             return
-        try:
-            self.couriers = self.order_store.list_couriers(include_archived=True)
-        except sqlite3.Error as error:
-            self.database_error = error
-            self._set_database_status(error)
-            return
-        self._render_couriers_table()
+        self._courier_refresh_generation += 1
+        generation = self._courier_refresh_generation
+        if self._courier_refresh_future is not None:
+            self._courier_refresh_future.cancel()
+        store = self.order_store
+
+        def loaded(couriers):
+            if generation != self._courier_refresh_generation:
+                return
+            self.couriers = couriers
+            self._render_couriers_table()
+
+        def failed(error):
+            if generation != self._courier_refresh_generation:
+                return
+            if isinstance(error, sqlite3.Error):
+                self.database_error = error
+                self._set_database_status(error)
+            logging.exception(
+                "Could not refresh couriers",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+        self._courier_refresh_future = self._run_background_task(
+            lambda: store.list_couriers(include_archived=True),
+            loaded,
+            failed,
+        )
 
     def _set_telegram_status(self, text, connected):
         color = SUCCESS_COLOR if connected else ERROR_COLOR
@@ -3436,27 +3911,41 @@ class App(ctk.CTk):
             self.telegram_username = self.telegram_bot.username
 
     def _run_retention_cleanup(self):
-        try:
-            removed = self.order_store.purge_expired_personal_data()
-            logging.info(
-                "Retention cleanup removed personal data from %s orders "
-                "and %s archived couriers",
-                removed["orders"],
-                removed["couriers"],
+        if self.order_store is not None:
+            store = self.order_store
+
+            def cleanup_succeeded(removed):
+                logging.info(
+                    "Retention cleanup removed personal data from %s orders "
+                    "and %s archived couriers",
+                    removed["orders"],
+                    removed["couriers"],
+                )
+
+            def cleanup_failed(error):
+                logging.error(
+                    "Could not remove expired personal data: %s",
+                    error,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+                messagebox.showwarning(
+                    "Не удалось удалить данные",
+                    f"Очистка данных по сроку хранения не выполнена: {error}",
+                    parent=self,
+                )
+
+            self._run_background_task(
+                store.purge_expired_personal_data,
+                cleanup_succeeded,
+                cleanup_failed,
             )
-        except (DataProtectionError, OSError, sqlite3.Error) as error:
-            logging.exception("Could not remove expired personal data")
-            messagebox.showwarning(
-                "Не удалось удалить данные",
-                f"Очистка данных по сроку хранения не выполнена: {error}",
-                parent=self,
-            )
-        finally:
-            self.after(24 * 60 * 60 * 1000, self._run_retention_cleanup)
+        self.after(24 * 60 * 60 * 1000, self._run_retention_cleanup)
 
     def _on_close(self):
         self.telegram_stop_event.set()
         self.telegram_bot_stop_event.set()
+        self._database_initialization_generation += 1
+        self._background_executor.shutdown(wait=False, cancel_futures=True)
         if self.zone_map_server is not None:
             self.zone_map_server.close()
         self.destroy()
