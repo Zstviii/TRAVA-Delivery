@@ -15,6 +15,12 @@ import customtkinter as ctk
 import requests
 
 from Module.address_lookup import resolve_delivery_address
+from Module.app_settings import (
+    APP_ENV_KEYS,
+    load_app_settings,
+    normalize_florist_telegram_ids,
+    save_app_settings,
+)
 from Module.data_protection import DataProtectionError
 from Module.order_processing import (
     ADDRESS_PREFIX,
@@ -50,6 +56,13 @@ STATUS_COLOR = "#D7B978"
 SUCCESS_COLOR = "#83D19A"
 ERROR_COLOR = "#F28B82"
 ORDER_COLUMN_WEIGHTS = (0.9, 1.3, 1.1, 2.3, 1.0, 0.9, 0.9, 1.4, 1.0)
+SECRET_SETTINGS = {"DADATA_API", "DADATA_SECRET", "TELEGRAM_BOT_TOKEN"}
+SETTING_LABELS = {
+    "DADATA_API": "DaData API token",
+    "DADATA_SECRET": "DaData secret",
+    "TELEGRAM_BOT_TOKEN": "Telegram bot token",
+    "FLORIST_TELEGRAM_IDS": "Telegram ID флористов",
+}
 MONTH_NAMES = (
     "Январь",
     "Февраль",
@@ -148,9 +161,13 @@ class App(ctk.CTk):
         self.bind_all("<Button-4>", self._scroll_scrollable_frame, add="+")
         self.bind_all("<Button-5>", self._scroll_scrollable_frame, add="+")
         self.telegram_stop_event = threading.Event()
+        self.telegram_bot_stop_event = threading.Event()
+        self._telegram_restart_generation = 0
         self._background_ui_updates = queue.SimpleQueue()
         self.telegram_bot = None
         self.telegram_thread = None
+        self.active_telegram_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.settings_entries = {}
         self.telegram_username = None
         self.zone_map_server = None
         self.bind_all("<Button-1>", self._close_calendar_on_outside_click, add="+")
@@ -250,6 +267,19 @@ class App(ctk.CTk):
             text_color=SURFACE_COLOR,
             font=ctk.CTkFont(family="Arial", size=14),
             command=lambda: self.show_page("Зоны доставок"),
+        ).pack(fill="x", padx=14, pady=4)
+
+        ctk.CTkButton(
+            sidebar,
+            text="Настройки",
+            anchor="w",
+            height=44,
+            corner_radius=10,
+            fg_color=PRIMARY_COLOR,
+            hover_color=PRIMARY_HOVER_COLOR,
+            text_color=SURFACE_COLOR,
+            font=ctk.CTkFont(family="Arial", size=14),
+            command=lambda: self.show_page("Настройки"),
         ).pack(fill="x", padx=14, pady=4)
 
         # Блок состояния системы
@@ -358,6 +388,7 @@ class App(ctk.CTk):
         self.pages["Заказы"] = self._create_orders_page()
         self.pages["Курьеры"] = self._create_couriers_page()
         self.pages["Зоны доставок"] = self._create_zones_page()
+        self.pages["Настройки"] = self._create_settings_page()
 
     # ==============================
     # СТРАНИЦА ЗАКАЗОВ
@@ -1128,6 +1159,153 @@ class App(ctk.CTk):
         self.zone_assignments_frame.pack(fill="both", expand=True, pady=(4, 0))
 
         return page
+
+    def _create_settings_page(self):
+        page = ctk.CTkFrame(
+            self.content_frame,
+            fg_color=BACKGROUND_COLOR,
+            corner_radius=0,
+        )
+        page.place(relwidth=1, relheight=1)
+
+        ctk.CTkLabel(
+            page,
+            text="Настройки",
+            font=ctk.CTkFont(size=30, weight="bold"),
+            text_color=TEXT_COLOR,
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            page,
+            text=(
+                "Управление значениями из Config/.env. Секреты скрыты. "
+                "Изменения DaData действуют сразу; при смене Telegram-токена "
+                "бот переподключится автоматически."
+            ),
+            font=ctk.CTkFont(size=14),
+            text_color=MUTED_COLOR,
+            justify="left",
+            wraplength=800,
+        ).pack(anchor="w", pady=(12, 16))
+
+        form = ctk.CTkFrame(
+            page,
+            fg_color=SURFACE_COLOR,
+            corner_radius=14,
+            border_width=1,
+            border_color=BORDER_COLOR,
+        )
+        form.pack(fill="x", anchor="n")
+        self.settings_entries = {}
+        values = load_app_settings()
+        for row, key in enumerate(APP_ENV_KEYS):
+            ctk.CTkLabel(
+                form,
+                text=SETTING_LABELS[key],
+                font=ctk.CTkFont(size=13, weight="bold"),
+                text_color=TEXT_COLOR,
+                anchor="w",
+            ).grid(row=row * 2, column=0, sticky="ew", padx=20, pady=(14, 4))
+            entry = ctk.CTkEntry(
+                form,
+                height=38,
+                show="*" if key in SECRET_SETTINGS else "",
+                placeholder_text="Пусто",
+            )
+            entry.grid(
+                row=row * 2 + 1,
+                column=0,
+                sticky="ew",
+                padx=20,
+                pady=(0, 4),
+            )
+            if values[key]:
+                entry.insert(0, values[key])
+            self.settings_entries[key] = entry
+        form.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            page,
+            text=(
+                "Для замены секрета выделите поле и введите новое значение. "
+                "Пустое поле очищает параметр. Изменения записываются с "
+                "ограниченными правами доступа в файл .env."
+            ),
+            font=ctk.CTkFont(size=12),
+            text_color=MUTED_COLOR,
+            justify="left",
+            wraplength=800,
+        ).pack(anchor="w", pady=(12, 8))
+
+        self.settings_status_label = ctk.CTkLabel(
+            page,
+            text="",
+            font=ctk.CTkFont(size=13),
+            text_color=MUTED_COLOR,
+            anchor="w",
+            justify="left",
+            wraplength=800,
+        )
+        self.settings_status_label.pack(anchor="w", pady=(4, 8))
+        ctk.CTkButton(
+            page,
+            text="Сохранить и применить",
+            height=40,
+            corner_radius=10,
+            fg_color=PRIMARY_COLOR,
+            hover_color=PRIMARY_HOVER_COLOR,
+            text_color=SURFACE_COLOR,
+            command=self._save_settings,
+        ).pack(anchor="w")
+        return page
+
+    def _save_settings(self):
+        values = {
+            key: self.settings_entries[key].get().strip()
+            for key in APP_ENV_KEYS
+        }
+        try:
+            values["FLORIST_TELEGRAM_IDS"] = normalize_florist_telegram_ids(
+                values["FLORIST_TELEGRAM_IDS"]
+            )
+            save_app_settings(values)
+        except (OSError, ValueError) as error:
+            self.settings_status_label.configure(
+                text=f"Не удалось сохранить настройки: {error}",
+                text_color=ERROR_COLOR,
+            )
+            return
+
+        previous_token = self.active_telegram_token
+        previous_florists = (
+            set(self.telegram_bot.florist_telegram_ids)
+            if self.telegram_bot is not None
+            else set()
+        )
+        for key, value in values.items():
+            os.environ[key] = value
+
+        new_token = values["TELEGRAM_BOT_TOKEN"]
+        new_florists = set(values["FLORIST_TELEGRAM_IDS"].split(",")) - {""}
+        token_changed = new_token != previous_token
+        if self.telegram_bot is not None and new_florists != previous_florists:
+            self.telegram_bot.set_florist_telegram_ids(new_florists)
+        if token_changed:
+            self.active_telegram_token = new_token
+            self._restart_telegram_bot()
+        elif (
+            new_token
+            and (
+                self.telegram_bot is None
+                or self.telegram_thread is None
+                or not self.telegram_thread.is_alive()
+            )
+        ):
+            self._restart_telegram_bot()
+
+        self.settings_status_label.configure(
+            text="Настройки сохранены и применены.",
+            text_color=SUCCESS_COLOR,
+        )
 
     def _refresh_zone_assignments(self):
         if self.order_store is None:
@@ -3115,6 +3293,8 @@ class App(ctk.CTk):
         )
 
     def _start_telegram_bot(self):
+        if self.telegram_stop_event.is_set():
+            return
         if self.order_store is None:
             self._set_telegram_status(
                 "Telegram-бот не запущен: сначала подключите базу данных",
@@ -3123,11 +3303,15 @@ class App(ctk.CTk):
             return
 
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.active_telegram_token = token
         if not token:
+            self.telegram_bot = None
             self._set_telegram_status(
                 "Telegram-бот не настроен: добавьте TELEGRAM_BOT_TOKEN в Config/.env",
                 False,
             )
+            return
+        if self.telegram_thread is not None and self.telegram_thread.is_alive():
             return
 
         self.telegram_bot = TelegramBot(
@@ -3136,16 +3320,73 @@ class App(ctk.CTk):
             on_courier_linked=self._queue_courier_refresh,
             on_order_updated=self._queue_order_refresh,
         )
+        self.telegram_bot_stop_event = threading.Event()
+        generation = self._telegram_restart_generation
         self.telegram_thread = threading.Thread(
             target=self.telegram_bot.run,
-            args=(self.telegram_stop_event, self._queue_telegram_status),
+            args=(
+                self.telegram_bot_stop_event,
+                lambda text, connected: self._queue_telegram_status(
+                    text,
+                    connected,
+                    generation,
+                ),
+            ),
             name="telegram-polling",
             daemon=True,
         )
         self.telegram_thread.start()
 
-    def _queue_telegram_status(self, text, connected):
+    def _restart_telegram_bot(self):
         if self.telegram_stop_event.is_set():
+            return
+        self._telegram_restart_generation += 1
+        generation = self._telegram_restart_generation
+        old_thread = self.telegram_thread
+        self.telegram_bot_stop_event.set()
+        self.telegram_bot = None
+        self.telegram_username = None
+        if old_thread is None or not old_thread.is_alive():
+            self.telegram_thread = None
+            self._start_telegram_bot()
+            return
+
+        self._set_telegram_status(
+            "Применяю настройки Telegram; ожидаю завершения текущего запроса",
+            False,
+        )
+        threading.Thread(
+            target=self._wait_for_telegram_bot_stop,
+            args=(old_thread, generation),
+            name="telegram-restart-wait",
+            daemon=True,
+        ).start()
+
+    def _wait_for_telegram_bot_stop(self, old_thread, generation):
+        old_thread.join(timeout=40)
+        if (
+            self.telegram_stop_event.is_set()
+            or generation != self._telegram_restart_generation
+        ):
+            return
+        if old_thread.is_alive():
+            self._background_ui_updates.put(
+                lambda: self._set_telegram_status(
+                    "Не удалось остановить старый запрос Telegram. "
+                    "Новый бот не запущен, чтобы избежать двух polling-сессий.",
+                    False,
+                )
+            )
+            return
+        self._background_ui_updates.put(self._start_telegram_bot)
+
+    def _queue_telegram_status(self, text, connected, generation=None):
+        if self.telegram_stop_event.is_set():
+            return
+        if (
+            generation is not None
+            and generation != self._telegram_restart_generation
+        ):
             return
         self._background_ui_updates.put(
             lambda status=text, is_connected=connected: self._set_telegram_status(
@@ -3215,6 +3456,7 @@ class App(ctk.CTk):
 
     def _on_close(self):
         self.telegram_stop_event.set()
+        self.telegram_bot_stop_event.set()
         if self.zone_map_server is not None:
             self.zone_map_server.close()
         self.destroy()

@@ -78,6 +78,18 @@ class TelegramBotTests(unittest.TestCase):
 
         api_call.assert_not_called()
 
+    def test_florist_ids_change_live_and_removed_users_lose_pending_sessions(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345", "67890"}
+        bot.florist_sessions["12345"] = {"step": "recipient", "data": {}}
+        bot.florist_sessions["67890"] = {"step": "recipient", "data": {}}
+
+        bot.set_florist_telegram_ids({"67890", "99999"})
+
+        self.assertEqual(bot.florist_telegram_ids, {"67890", "99999"})
+        self.assertNotIn("12345", bot.florist_sessions)
+        self.assertIn("67890", bot.florist_sessions)
+
     def test_unconsented_user_is_shown_privacy_notice_before_bot_actions(self):
         bot = TelegramBot("test-token", self.store)
         with patch.object(bot, "_api_call") as api_call:

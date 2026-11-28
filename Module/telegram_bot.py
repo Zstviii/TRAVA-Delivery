@@ -72,6 +72,12 @@ class TelegramBot:
         self.florist_telegram_ids = {v.strip() for v in os.getenv('FLORIST_TELEGRAM_IDS', '').split(',') if v.strip().isdigit()}
         self.florist_sessions: dict[str, dict[str, object]] = {}
 
+    def set_florist_telegram_ids(self, telegram_ids: set[str]) -> None:
+        removed_ids = self.florist_telegram_ids - telegram_ids
+        self.florist_telegram_ids = set(telegram_ids)
+        for chat_id in removed_ids:
+            self.florist_sessions.pop(chat_id, None)
+
     def _api_call(self, method: str, payload: dict[str, object] | None = None):
         return self._api_call_using_session(self.session, method, payload)
 
