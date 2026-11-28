@@ -21,6 +21,28 @@ TELEGRAM_API_URL = "https://api.telegram.org/bot{token}/{method}"
 ORDERS_BUTTON = "Заказы"
 CREATE_ORDER_BUTTON = "Создать заказ"
 MESSAGE_LIMIT = 3500
+PRIVACY_POLICY_VERSION = "v1"
+PRIVACY_POLICY_TEXT = (
+    "Политика обработки данных Trava (черновик)\n\n"
+    "Оператор: [укажите наименование/ФИО, адрес и ИНН]. "
+    "Контакт для вопросов и запросов на удаление: [укажите email или телефон]. "
+    "Не запускайте сбор данных, пока эти поля не заполнены.\n\n"
+    "Для доставки обрабатываются имя, телефон, адрес, этаж, квартира, "
+    "домофон, комментарий и координаты получателя; для курьера — имя, "
+    "телефон и идентификаторы Telegram. Данные используются только для "
+    "создания, назначения и выполнения заказов и хранятся в локальной "
+    "базе магазина. Поля с персональными данными шифруются на диске; "
+    "мастер-пароль хранится только в памяти приложения.\n\n"
+    "Адрес доставки передаётся DaData для нормализации и определения "
+    "координат/зоны. Имя и телефон получателя туда не передаются. "
+    "Сообщения Telegram обрабатываются инфраструктурой Telegram.\n\n"
+    "Данные получателя удаляются через 90 дней после доставки или отмены "
+    "заказа; данные курьера — через 90 дней после архивации. Команда "
+    "/delete_my_data удаляет привязку Telegram и данные Telegram курьера; "
+    "для запросов по заказам свяжитесь с оператором по указанному выше "
+    "контакту. Перед передачей данных получателя оператор должен получить "
+    "его согласие. Политика v1."
+)
 
 
 class TelegramConflictError(RuntimeError):
@@ -167,15 +189,50 @@ class TelegramBot:
         if chat_id is None or user_id is None:
             return
         if chat.get("type") != "private":
-            self._send_message(
-                chat_id,
-                "Откройте личный чат с ботом, чтобы подключить аккаунт "
-                "и просматривать заказы.",
-            )
             return
 
         parts = text.strip().split(maxsplit=1)
         command = parts[0].split("@", maxsplit=1)[0].lower() if parts else ""
+
+        if command == "/privacy":
+            self._send_message(
+                chat_id,
+                PRIVACY_POLICY_TEXT,
+                reply_markup=self._privacy_keyboard(),
+            )
+            return
+
+        if command in {"/delete_my_data", "/delete_data"}:
+            self.pending_link_chats.pop(str(chat_id), None)
+            self.florist_sessions.pop(str(chat_id), None)
+            removed = self.order_store.erase_telegram_user_data(
+                chat_id, user_id
+            )
+            self._send_message(
+                chat_id,
+                (
+                    "Личные данные учётной записи курьера удалены, активные "
+                    "заказы сняты с назначения. Данные получателей удаляются "
+                    "по сроку хранения; для запроса по заказу см. /privacy."
+                    if removed
+                    else "Данные Telegram-курьера не найдены, согласие "
+                    "отозвано. Для данных получателя см. /privacy."
+                ),
+            )
+            return
+
+        if not self.order_store.has_privacy_consent(
+            user_id, PRIVACY_POLICY_VERSION
+        ):
+            self._send_message(
+                chat_id,
+                "До использования бота ознакомьтесь с /privacy. "
+                "Продолжая, вы соглашаетесь на обработку данных Telegram "
+                "для работы бота. Для данных получателя потребуется его "
+                "отдельное согласие перед вводом.",
+                reply_markup=self._privacy_keyboard(),
+            )
+            return
 
         if str(user_id) in self.florist_telegram_ids:
             if command == "/start":
@@ -283,6 +340,19 @@ class TelegramBot:
             "resize_keyboard": True,
         }
 
+    @staticmethod
+    def _privacy_keyboard() -> dict[str, object]:
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "Принимаю политику",
+                        "callback_data": "privacy:accept",
+                    }
+                ]
+            ]
+        }
+
     def _handle_florist_message(self, chat_id: int | str, text: str) -> None:
         key = str(chat_id)
         value = text.strip()
@@ -299,8 +369,34 @@ class TelegramBot:
             self._send_message(chat_id, "Создание заказа отменено.", reply_markup=self._florist_keyboard())
             return
         if value.casefold() in {CREATE_ORDER_BUTTON.casefold(), "/neworder"}:
-            self.florist_sessions[key] = {"step": "recipient", "data": {}}
-            self._send_message(chat_id, "Введите имя получателя:")
+            self.florist_sessions[key] = {
+                "step": "customer_consent",
+                "data": {},
+            }
+            self._send_message(
+                chat_id,
+                "Перед вводом данных получите согласие получателя на обработку "
+                "имени, телефона, адреса и деталей доставки. Адрес будет "
+                "передан DaData для нормализации и координат; хранение — до "
+                "90 дней после доставки или отмены. Не продолжайте без его "
+                "согласия.",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "Получатель уведомлён и согласен",
+                                "callback_data": "florist:customer_consent",
+                            }
+                        ],
+                        [
+                            {
+                                "text": "Отмена",
+                                "callback_data": "florist:cancel",
+                            }
+                        ],
+                    ]
+                },
+            )
             return
         session = self.florist_sessions.get(key)
         if session is None:
@@ -308,6 +404,13 @@ class TelegramBot:
             return
 
         step = str(session["step"])
+        if step == "customer_consent":
+            self._send_message(
+                chat_id,
+                "Сначала подтвердите получение согласия получателя кнопкой "
+                "в предыдущем сообщении или отправьте /cancel.",
+            )
+            return
         data = session["data"]
         prompts = {
             "recipient": ("recipient", "Введите номер телефона получателя:"),
@@ -560,6 +663,41 @@ class TelegramBot:
 
         key = str(chat_id)
         session = self.florist_sessions.get(key)
+        if data == "florist:customer_consent":
+            if session is None or session.get("step") != "customer_consent":
+                self._api_call(
+                    "answerCallbackQuery",
+                    {
+                        "callback_query_id": callback_id,
+                        "text": "Эта форма уже закрыта.",
+                    },
+                )
+                return
+            session["step"] = "recipient"
+            self._api_call(
+                "answerCallbackQuery",
+                {
+                    "callback_query_id": callback_id,
+                    "text": "Подтверждение принято.",
+                },
+            )
+            self._send_message(chat_id, "Введите имя получателя:")
+            return
+        if data == "florist:cancel" and session is not None:
+            self.florist_sessions.pop(key, None)
+            self._api_call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_id, "text": "Создание отменено."},
+            )
+            self._api_call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": "Создание заказа отменено.",
+                },
+            )
+            return
         if session is None or session.get("step") != "confirm":
             self._api_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Эта форма уже закрыта."})
             return
@@ -858,6 +996,26 @@ class TelegramBot:
         message_id = message.get("message_id")
         user_id = sender.get("id")
         if chat_id is None or message_id is None or user_id is None:
+            return
+        if not isinstance(chat, Mapping) or chat.get("type") not in {
+            None,
+            "private",
+        }:
+            return
+
+        if data == "privacy:accept":
+            self.order_store.record_privacy_consent(
+                user_id, PRIVACY_POLICY_VERSION
+            )
+            self._api_call(
+                "answerCallbackQuery",
+                {"callback_query_id": callback_id, "text": "Согласие сохранено."},
+            )
+            self._send_message(
+                chat_id,
+                "Согласие сохранено. Отправьте /start, чтобы открыть меню.",
+                show_orders_button=True,
+            )
             return
 
         if str(user_id) in self.florist_telegram_ids and data.startswith("florist:"):

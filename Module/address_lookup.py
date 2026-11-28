@@ -2,6 +2,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
+from getpass import getpass
 from pathlib import Path
 
 import httpx
@@ -111,14 +112,21 @@ def _run_address_diagnostic() -> int:
         print("Адрес не указан.")
         return 2
 
-    query = f"{ADDRESS_PREFIX}, {address}"
     try:
+        passphrase = getpass("Мастер-пароль локальной базы: ")
+        if not OrderStore.has_encryption_metadata():
+            confirmation = getpass("Повторите мастер-пароль: ")
+            if confirmation != passphrase:
+                print("Пароли не совпали; база не изменена.")
+                return 1
+        store = OrderStore(passphrase=passphrase)
+        query = f"{ADDRESS_PREFIX}, {address}"
+        print("Адрес будет передан DaData для нормализации и геокодирования.")
         checked = DadataAPI.check_address(query)
-        store = OrderStore()
         result = _resolve_lookup_result(checked, store.detect_delivery_zone)
         zones = store.list_delivery_zones()
-    except RuntimeError as error:
-        print(f"Ошибка DaData: {error}")
+    except (RuntimeError, ValueError) as error:
+        print(f"Ошибка диагностики: {error}")
         return 1
     except sqlite3.Error as error:
         print(f"Ошибка базы зон доставки: {error}")

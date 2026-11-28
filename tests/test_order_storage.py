@@ -2,17 +2,20 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from Module.order_storage import OrderStore
+from Module.data_protection import InvalidPassphraseError
+
+TEST_PASSPHRASE = "test-passphrase"
 
 
 class OrderStoreTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.database_path = Path(self.temp_dir.name) / "orders.sqlite3"
-        self.store = OrderStore(self.database_path)
+        self.store = OrderStore(self.database_path, passphrase=TEST_PASSPHRASE)
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -48,6 +51,110 @@ class OrderStoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.list_orders(date(2026, 11, 28))[0]["order_no"],
             "ORD-000002",
+        )
+
+    def test_personal_fields_are_encrypted_and_wrong_passphrase_is_rejected(self):
+        order_id = self.create_order()
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(code, 12345, 12345, "courier")
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            order_row = connection.execute(
+                "SELECT recipient, phone, street_address FROM orders WHERE id = ?",
+                (order_id,),
+            ).fetchone()
+            courier_row = connection.execute(
+                """
+                SELECT name, phone, telegram_chat_id, telegram_user_id,
+                       telegram_username, phone_lookup,
+                       telegram_chat_id_lookup, telegram_user_id_lookup
+                FROM couriers WHERE id = ?
+                """,
+                (courier_id,),
+            ).fetchone()
+
+        self.assertTrue(all(value.startswith("enc:v1:") for value in order_row))
+        self.assertTrue(
+            all(value.startswith("enc:v1:") for value in courier_row[:5])
+        )
+        self.assertTrue(
+            all(value.startswith("hmac:v1:") for value in courier_row[5:])
+        )
+        self.assertEqual(self.store.get_order(order_id)["recipient"], "Иван")
+        with self.assertRaises(InvalidPassphraseError):
+            OrderStore(self.database_path, passphrase="another-test-passphrase")
+
+    def test_retention_purges_old_orders_and_archived_courier_data_once(self):
+        old_date = date.today() - timedelta(days=120)
+        order_id = self.create_order(order_date=old_date)
+        recent_order_id = self.create_order(order_date=old_date)
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        link_code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(link_code, 12345, 12345, "courier")
+        self.store.archive_courier(courier_id)
+        old_timestamp = datetime.combine(
+            old_date, datetime.min.time(), tzinfo=UTC
+        ).isoformat()
+        with self.store._connection() as connection:
+            connection.execute(
+                """
+                UPDATE orders
+                SET status = 'Доставлен', delivered_at = ?, completed_at = ?
+                WHERE id = ?
+                """,
+                (old_timestamp, old_timestamp, order_id),
+            )
+            recent_completion = (
+                datetime.now(UTC) - timedelta(days=89)
+            ).isoformat()
+            connection.execute(
+                """
+                UPDATE orders
+                SET status = 'Доставлен', completed_at = ?
+                WHERE id = ?
+                """,
+                (recent_completion, recent_order_id),
+            )
+            connection.execute(
+                "UPDATE couriers SET archived_at = ? WHERE id = ?",
+                (old_timestamp, courier_id),
+            )
+
+        result = self.store.purge_expired_personal_data()
+
+        self.assertEqual(result, {"orders": 1, "couriers": 1})
+        order = self.store.get_order(order_id)
+        self.assertEqual(order["recipient"], "")
+        self.assertEqual(order["phone"], "")
+        self.assertIsNone(order["latitude"])
+        self.assertEqual(
+            self.store.get_order(recent_order_id)["recipient"],
+            "Иван",
+        )
+        courier = self.store.list_couriers(include_archived=True)[0]
+        self.assertEqual(courier["name"], "Данные удалены")
+        self.assertEqual(courier["phone"], "")
+        self.assertIsNone(courier["telegram_chat_id"])
+        self.assertFalse(self.store.has_privacy_consent(12345, "v1"))
+        with self.assertRaisesRegex(ValueError, "удалены по сроку хранения"):
+            self.store.update_order(
+                order_id,
+                recipient="Иван",
+                phone="+7 900 000-00-00",
+                street_address="Ленина, 10",
+                floor="",
+                apartment="",
+                intercom="",
+                order_date=old_date,
+                delivery_time="",
+                delivery_time_end="",
+                comment="",
+                courier_phone=None,
+                zone_id=None,
+            )
+        self.assertEqual(
+            self.store.purge_expired_personal_data(),
+            {"orders": 0, "couriers": 0},
         )
 
     def test_order_counts_include_delivered_orders_for_selected_date(self):
@@ -683,7 +790,9 @@ class OrderStoreTests(unittest.TestCase):
                 """
             )
 
-        migrated_store = OrderStore(legacy_database_path)
+        migrated_store = OrderStore(
+            legacy_database_path, passphrase=TEST_PASSPHRASE
+        )
         courier_id = migrated_store.add_courier("Старый курьер", "+7 922 222-22-22")
         code = migrated_store.create_telegram_link_code(courier_id)
         migrated_store.link_telegram_account(code, 222, 333, None)
@@ -734,11 +843,25 @@ class OrderStoreTests(unittest.TestCase):
                 """
             )
 
-        migrated_store = OrderStore(legacy_database_path)
+        migrated_store = OrderStore(
+            legacy_database_path, passphrase=TEST_PASSPHRASE
+        )
         saved = migrated_store.list_orders(date(2026, 11, 27))[0]
         self.assertEqual(saved["status"], "Взят курьером")
         self.assertEqual(saved["courier_name"], "Старый курьер")
         self.assertIsNone(saved["zone_name"])
+        with closing(sqlite3.connect(legacy_database_path)) as connection:
+            order_pii = connection.execute(
+                "SELECT recipient, phone, street_address FROM orders WHERE id = 1"
+            ).fetchone()
+            courier_pii = connection.execute(
+                "SELECT name, phone, phone_lookup FROM couriers WHERE id = 1"
+            ).fetchone()
+        self.assertTrue(all(value.startswith("enc:v1:") for value in order_pii))
+        self.assertTrue(
+            all(value.startswith("enc:v1:") for value in courier_pii[:2])
+        )
+        self.assertTrue(courier_pii[2].startswith("hmac:v1:"))
 
     def test_six_digit_link_code_attempts_are_locked_after_five_failures(self):
         courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")

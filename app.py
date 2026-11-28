@@ -9,12 +9,13 @@ import webbrowser
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
-from tkinter import messagebox
+from tkinter import BooleanVar, messagebox, simpledialog
 
 import customtkinter as ctk
 import requests
 
 from Module.address_lookup import resolve_delivery_address
+from Module.data_protection import DataProtectionError
 from Module.order_processing import (
     ADDRESS_PREFIX,
     ORDER_COLUMN_HEADERS,
@@ -81,10 +82,53 @@ class App(ctk.CTk):
 
         self.order_store = None
         self.database_error = None
+        passphrase = simpledialog.askstring(
+            "Защита базы данных",
+            "Введите мастер-пароль для локальной базы данных.\n"
+            "Он не сохраняется и не может быть восстановлен.",
+            show="*",
+            parent=self,
+        )
+        if passphrase is None:
+            self.destroy()
+            return
         try:
-            self.order_store = OrderStore()
+            needs_confirmation = not OrderStore.has_encryption_metadata()
         except (OSError, sqlite3.Error) as error:
-            self.database_error = error
+            messagebox.showerror(
+                "База данных не открыта",
+                f"Не удалось проверить базу данных: {error}",
+                parent=self,
+            )
+            self.destroy()
+            return
+        if needs_confirmation:
+            confirmation = simpledialog.askstring(
+                "Подтверждение мастер-пароля",
+                "Введите мастер-пароль ещё раз. Проверка сложности не выполняется.",
+                show="*",
+                parent=self,
+            )
+            if confirmation is None or confirmation != passphrase:
+                messagebox.showerror(
+                    "База данных не открыта",
+                    "Пароли не совпали. Данные не были изменены.",
+                    parent=self,
+                )
+                self.destroy()
+                return
+        try:
+            self.order_store = OrderStore(passphrase=passphrase)
+        except (DataProtectionError, OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror(
+                "База данных не открыта",
+                str(error),
+                parent=self,
+            )
+            self.destroy()
+            return
+        finally:
+            passphrase = ""
 
         # Данные заказов и курьеров хранятся локально в SQLite.
         self.orders = []
@@ -128,6 +172,7 @@ class App(ctk.CTk):
         self.load_orders()
         self._render_couriers_table()
         self.after(50, self._process_background_ui_updates)
+        self.after(24 * 60 * 60 * 1000, self._run_retention_cleanup)
         self.after(100, self._start_telegram_bot)
 
     # ==============================
@@ -763,6 +808,18 @@ class App(ctk.CTk):
         comment_entry = ctk.CTkTextbox(form, height=80)
         comment_entry.grid(row=16, column=0, sticky="ew", pady=(0, 8))
 
+        recipient_consent = BooleanVar(master=self, value=False)
+        ctk.CTkCheckBox(
+            form,
+            text=(
+                "Получено согласие получателя на обработку данных, передачу "
+                "адреса DaData и хранение до 90 дней после завершения заказа"
+            ),
+            variable=recipient_consent,
+            text_color=TEXT_COLOR,
+            wraplength=440,
+        ).grid(row=17, column=0, sticky="w", pady=(0, 8))
+
         error_label = ctk.CTkLabel(
             form,
             text="",
@@ -770,7 +827,7 @@ class App(ctk.CTk):
             wraplength=440,
             justify="left",
         )
-        error_label.grid(row=17, column=0, sticky="w", pady=(0, 6))
+        error_label.grid(row=18, column=0, sticky="w", pady=(0, 6))
 
         def save_order():
             if self.order_store is None:
@@ -780,6 +837,11 @@ class App(ctk.CTk):
                 return
 
             try:
+                if not recipient_consent.get():
+                    raise ValueError(
+                        "Перед сохранением получите согласие получателя на "
+                        "обработку его данных и передачу адреса DaData."
+                    )
                 delivery_time = get_delivery_time()
                 delivery_time_end = get_delivery_time_end()
                 if delivery_time_end and not delivery_time:
@@ -867,7 +929,7 @@ class App(ctk.CTk):
                 )
 
         buttons = ctk.CTkFrame(form, fg_color="transparent")
-        buttons.grid(row=18, column=0, sticky="ew", pady=(4, 8))
+        buttons.grid(row=19, column=0, sticky="ew", pady=(4, 8))
         ctk.CTkButton(
             buttons,
             text="Отмена",
@@ -1409,6 +1471,7 @@ class App(ctk.CTk):
         self._set_database_status()
         if should_render:
             self._search_orders()
+            self._render_couriers_table()
 
     # ==============================
     # ОБРАБОТКА ПОЛУЧЕННЫХ ЗАКАЗОВ
@@ -3130,6 +3193,25 @@ class App(ctk.CTk):
         )
         if connected and self.telegram_bot:
             self.telegram_username = self.telegram_bot.username
+
+    def _run_retention_cleanup(self):
+        try:
+            removed = self.order_store.purge_expired_personal_data()
+            logging.info(
+                "Retention cleanup removed personal data from %s orders "
+                "and %s archived couriers",
+                removed["orders"],
+                removed["couriers"],
+            )
+        except (DataProtectionError, OSError, sqlite3.Error) as error:
+            logging.exception("Could not remove expired personal data")
+            messagebox.showwarning(
+                "Не удалось удалить данные",
+                f"Очистка данных по сроку хранения не выполнена: {error}",
+                parent=self,
+            )
+        finally:
+            self.after(24 * 60 * 60 * 1000, self._run_retention_cleanup)
 
     def _on_close(self):
         self.telegram_stop_event.set()

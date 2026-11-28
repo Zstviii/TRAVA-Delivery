@@ -8,11 +8,18 @@ from Module.order_storage import OrderStore
 from Module.navigation_links import build_navigation_links
 from Module.telegram_bot import TelegramBot
 
+TEST_PASSPHRASE = "test-passphrase"
+
 
 class TelegramBotTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.store = OrderStore(Path(self.temp_dir.name) / "orders.sqlite3")
+        self.store = OrderStore(
+            Path(self.temp_dir.name) / "orders.sqlite3",
+            passphrase=TEST_PASSPHRASE,
+        )
+        for telegram_user_id in (12345, 67890, 99999, 11111, 22222, 333):
+            self.store.record_privacy_consent(telegram_user_id, "v1")
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -54,6 +61,142 @@ class TelegramBotTests(unittest.TestCase):
             api_call.call_args.args[1]["reply_markup"]["keyboard"],
             [[{"text": "Заказы"}]],
         )
+
+    def test_group_messages_are_ignored_without_a_reply(self):
+        bot = TelegramBot("test-token", self.store)
+
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": -1001, "type": "group"},
+                        "from": {"id": 12345},
+                        "text": "hello",
+                    }
+                }
+            )
+
+        api_call.assert_not_called()
+
+    def test_unconsented_user_is_shown_privacy_notice_before_bot_actions(self):
+        bot = TelegramBot("test-token", self.store)
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 55555, "type": "private"},
+                        "from": {"id": 55555},
+                        "text": "/start",
+                    }
+                }
+            )
+
+        payload = api_call.call_args.args[1]
+        self.assertIn("/privacy", payload["text"])
+        self.assertEqual(
+            payload["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            "privacy:accept",
+        )
+        self.assertFalse(self.store.has_privacy_consent(55555, "v1"))
+
+    def test_privacy_acceptance_is_recorded_and_delete_command_revokes_it(self):
+        bot = TelegramBot("test-token", self.store)
+        callback = {
+            "callback_query": {
+                "id": "privacy-accept",
+                "from": {"id": 55555},
+                "message": {
+                    "message_id": 1,
+                    "chat": {"id": 55555, "type": "private"},
+                },
+                "data": "privacy:accept",
+            }
+        }
+        with patch.object(bot, "_api_call"):
+            bot._handle_update(callback)
+
+        self.assertTrue(self.store.has_privacy_consent(55555, "v1"))
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 55555, "type": "private"},
+                        "from": {"id": 55555},
+                        "text": "/delete_my_data",
+                    }
+                }
+            )
+
+        self.assertFalse(self.store.has_privacy_consent(55555, "v1"))
+        self.assertIn("отозвано", api_call.call_args.args[1]["text"])
+
+    def test_delete_my_data_erases_linked_courier_personal_data(self):
+        courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
+        code = self.store.create_telegram_link_code(courier_id)
+        self.store.link_telegram_account(code, 12345, 12345, "courier")
+        order_id = self.store.create_order(
+            recipient="Получатель",
+            phone="+7 900 000-00-00",
+            street_address="Ленина, 10",
+            order_date=date.today(),
+        )
+        self.store.assign_courier(order_id, "+7 911 111-11-11")
+        bot = TelegramBot("test-token", self.store)
+
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 12345, "type": "private"},
+                        "from": {"id": 12345},
+                        "text": "/delete_my_data",
+                    }
+                }
+            )
+
+        courier = self.store.list_couriers(include_archived=True)[0]
+        self.assertEqual(courier["name"], "Данные удалены")
+        self.assertEqual(courier["phone"], "")
+        self.assertIsNone(self.store.get_courier_by_telegram_chat_id(12345))
+        order = self.store.get_order(order_id)
+        self.assertEqual(order["status"], "Новый")
+        self.assertIsNone(order["courier_id"])
+        self.assertFalse(self.store.has_privacy_consent(12345, "v1"))
+        self.assertIn("удалены", api_call.call_args.args[1]["text"])
+
+    def test_florist_must_confirm_customer_consent_before_entering_order_data(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        start = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "/neworder",
+            }
+        }
+        with patch.object(bot, "_api_call") as api_call:
+            bot._handle_update(start)
+            self.assertEqual(
+                bot.florist_sessions["12345"]["step"],
+                "customer_consent",
+            )
+            callback_message = {
+                "message_id": 22,
+                "chat": {"id": 12345, "type": "private"},
+            }
+            bot._handle_update(
+                {
+                    "callback_query": {
+                        "id": "customer-consent",
+                        "from": {"id": 12345},
+                        "message": callback_message,
+                        "data": "florist:customer_consent",
+                    }
+                }
+            )
+
+        self.assertEqual(bot.florist_sessions["12345"]["step"], "recipient")
+        self.assertIn("Введите имя", api_call.call_args.args[1]["text"])
 
     def test_orders_button_only_returns_orders_assigned_to_linked_courier(self):
         courier_id = self.store.add_courier("Курьер", "+7 911 111-11-11")
@@ -477,20 +620,38 @@ class TelegramBotTests(unittest.TestCase):
                 }
             )
 
-        self.assertIn("личный чат", api_call.call_args.args[1]["text"])
+        api_call.assert_not_called()
 
 
     def test_allowed_florist_creates_order_in_local_database(self):
         bot = TelegramBot("test-token", self.store)
         bot.florist_telegram_ids = {"12345"}
         messages = [
-            "Создать заказ", "Получатель", "+7 900 000-00-00",
+            "Получатель", "+7 900 000-00-00",
             "Ленина, 10", "-", "12:30", "2", "15", "123", "Позвонить"
         ]
         with patch.object(bot, "_api_call") as api_call, patch(
             "Module.address_lookup.DadataAPI.check_address",
             return_value={"address": "Киров, Ленина, 10", "geo_lat": None, "geo_lon": None},
         ) as check_address:
+            bot._handle_update({
+                "message": {
+                    "chat": {"id": 12345, "type": "private"},
+                    "from": {"id": 12345},
+                    "text": "Создать заказ",
+                }
+            })
+            bot._handle_update({
+                "callback_query": {
+                    "id": "customer-consent",
+                    "from": {"id": 12345},
+                    "message": {
+                        "message_id": 76,
+                        "chat": {"id": 12345, "type": "private"},
+                    },
+                    "data": "florist:customer_consent",
+                }
+            })
             for text in messages:
                 bot._handle_update({
                     "message": {
@@ -530,7 +691,6 @@ class TelegramBotTests(unittest.TestCase):
         bot = TelegramBot("test-token", self.store)
         bot.florist_telegram_ids = {"12345"}
         messages = [
-            "Создать заказ",
             "Получатель",
             "+7 900 000-00-00",
             "Ленина, 10",
@@ -554,6 +714,28 @@ class TelegramBotTests(unittest.TestCase):
             "detect_delivery_zone",
             return_value=(None, "outside"),
         ):
+            bot._handle_update(
+                {
+                    "message": {
+                        "chat": {"id": 12345, "type": "private"},
+                        "from": {"id": 12345},
+                        "text": "Создать заказ",
+                    }
+                }
+            )
+            bot._handle_update(
+                {
+                    "callback_query": {
+                        "id": "customer-consent",
+                        "from": {"id": 12345},
+                        "message": {
+                            "message_id": 76,
+                            "chat": {"id": 12345, "type": "private"},
+                        },
+                        "data": "florist:customer_consent",
+                    }
+                }
+            )
             for text in messages:
                 bot._handle_update(
                     {

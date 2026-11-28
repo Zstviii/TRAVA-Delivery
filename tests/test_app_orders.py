@@ -9,6 +9,24 @@ from app import App
 
 
 class LocalOrderLoadingTests(unittest.TestCase):
+    def test_loaded_couriers_are_rendered_after_background_order_load(self):
+        app = Mock()
+        app._orders_load_generation = 3
+        app.orders = []
+        app.couriers = []
+        app._orders_table_needs_render = True
+
+        App._apply_loaded_orders(
+            app,
+            3,
+            [],
+            {"total": 0, "delivered": 0},
+            [{"id": 1, "name": "Курьер"}],
+        )
+
+        app._search_orders.assert_called_once_with()
+        app._render_couriers_table.assert_called_once_with()
+
     def test_zone_assigned_couriers_are_first_in_order_courier_choices(self):
         app = App.__new__(App)
         app.couriers = [
@@ -98,6 +116,7 @@ class LocalOrderLoadingTests(unittest.TestCase):
             patch.object(App, "_show_orders_state"),
             patch.object(App, "_set_database_status"),
             patch.object(App, "_search_orders") as render,
+            patch.object(App, "_render_couriers_table") as render_couriers,
             patch("app.threading.Thread") as worker,
         ):
             App.load_orders(app)
@@ -115,6 +134,7 @@ class LocalOrderLoadingTests(unittest.TestCase):
             text="Доставлено: 0"
         )
         render.assert_called_once_with()
+        render_couriers.assert_called_once_with()
         self.assertEqual(len(app.orders), 1)
 
     def test_refresh_skips_table_rebuild_when_order_data_is_unchanged(self):

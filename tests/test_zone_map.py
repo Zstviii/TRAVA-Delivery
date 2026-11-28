@@ -8,11 +8,16 @@ from urllib.request import Request, urlopen
 from Module.order_storage import OrderStore
 from Module.zone_map import ZoneMapServer
 
+TEST_PASSPHRASE = "test-passphrase"
+
 
 class ZoneMapServerTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.store = OrderStore(Path(self.temp_dir.name) / "orders.sqlite3")
+        self.store = OrderStore(
+            Path(self.temp_dir.name) / "orders.sqlite3",
+            passphrase=TEST_PASSPHRASE,
+        )
         self.server = ZoneMapServer(self.store)
 
     def tearDown(self):

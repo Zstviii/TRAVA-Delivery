@@ -143,6 +143,7 @@ class DadataAddressTests(unittest.TestCase):
                 "Module.address_lookup.DadataAPI.check_address",
                 return_value=response,
             ) as check_address,
+            patch("Module.address_lookup.getpass", return_value="test-passphrase"),
             patch("Module.address_lookup.OrderStore") as order_store,
         ):
             order_store.return_value.detect_delivery_zone = Mock(

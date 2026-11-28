@@ -4,25 +4,91 @@ import math
 import secrets
 import sqlite3
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from Module.data_protection import (
+    ENCRYPTED_VALUE_PREFIX,
+    DataProtectionError,
+    PersonalDataCipher,
+)
 from Module.zone_geometry import point_in_polygon, validate_polygon
 
 DATABASE_PATH = Path(__file__).resolve().parent.parent / "data" / "orders.sqlite3"
 
 
 class OrderStore:
-    def __init__(self, database_path: str | Path = DATABASE_PATH):
+    def __init__(
+        self,
+        database_path: str | Path = DATABASE_PATH,
+        *,
+        passphrase: str,
+    ):
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        encryption_record = self._read_encryption_record()
+        self._needs_data_migration = encryption_record is None
+        salt = (
+            encryption_record[0]
+            if encryption_record is not None
+            else PersonalDataCipher.new_salt()
+        )
+        self.data_cipher_salt = salt
+        self.data_cipher = PersonalDataCipher(passphrase, salt)
+        if encryption_record is not None:
+            self.data_cipher.verify(encryption_record[1])
         self._initialize()
+
+    @staticmethod
+    def has_encryption_metadata(
+        database_path: str | Path = DATABASE_PATH,
+    ) -> bool:
+        path = Path(database_path)
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        with closing(sqlite3.connect(path)) as connection:
+            table = connection.execute(
+                """
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'personal_data_protection'
+                """
+            ).fetchone()
+        return table is not None
+
+    def _read_encryption_record(self) -> tuple[bytes, str] | None:
+        if not self.database_path.exists() or self.database_path.stat().st_size == 0:
+            return None
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            table = connection.execute(
+                """
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'personal_data_protection'
+                """
+            ).fetchone()
+            if table is None:
+                return None
+            record = connection.execute(
+                """
+                SELECT salt, verifier
+                FROM personal_data_protection
+                WHERE id = 1
+                """
+            ).fetchone()
+        if record is None or not isinstance(record[0], bytes):
+            raise DataProtectionError(
+                "Не найдены параметры шифрования базы. "
+                "Не удаляйте файлы базы и обратитесь к администратору."
+            )
+        if not isinstance(record[1], str):
+            raise DataProtectionError("Повреждена проверка ключа базы данных.")
+        return record[0], record[1]
 
     def _connect(self):
         connection = sqlite3.connect(self.database_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA secure_delete = ON")
         return connection
 
     @contextmanager
@@ -86,9 +152,11 @@ class OrderStore:
                     latitude REAL,
                     longitude REAL,
                     delivered_at TEXT,
+                    completed_at TEXT,
                     delivery_fee_kopecks INTEGER,
                     is_paid INTEGER NOT NULL DEFAULT 0,
-                    paid_at TEXT
+                    paid_at TEXT,
+                    personal_data_purged_at TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS telegram_link_attempts (
@@ -96,6 +164,18 @@ class OrderStore:
                     failed_attempts INTEGER NOT NULL,
                     window_started_at TEXT NOT NULL,
                     blocked_until TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS personal_data_protection (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    salt BLOB NOT NULL,
+                    verifier TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS telegram_privacy_consents (
+                    user_lookup TEXT PRIMARY KEY,
+                    policy_version TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL
                 );
                 """
             )
@@ -113,9 +193,11 @@ class OrderStore:
                 ("latitude", "REAL"),
                 ("longitude", "REAL"),
                 ("delivered_at", "TEXT"),
+                ("completed_at", "TEXT"),
                 ("delivery_fee_kopecks", "INTEGER"),
                 ("is_paid", "INTEGER NOT NULL DEFAULT 0"),
                 ("paid_at", "TEXT"),
+                ("personal_data_purged_at", "TEXT"),
             ):
                 if name not in order_columns:
                     connection.execute(
@@ -133,11 +215,24 @@ class OrderStore:
                 ("link_code_hash", "TEXT"),
                 ("link_code_created_at", "TEXT"),
                 ("is_active", "INTEGER NOT NULL DEFAULT 1"),
+                ("phone_lookup", "TEXT"),
+                ("telegram_chat_id_lookup", "TEXT"),
+                ("telegram_user_id_lookup", "TEXT"),
+                ("archived_at", "TEXT"),
+                ("personal_data_purged_at", "TEXT"),
             ):
                 if name not in courier_columns:
                     connection.execute(
                         f"ALTER TABLE couriers ADD COLUMN {name} {declaration}"
                     )
+            connection.execute(
+                """
+                UPDATE couriers
+                SET archived_at = ?
+                WHERE is_active = 0 AND archived_at IS NULL
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
             connection.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_couriers_telegram_chat_id
@@ -154,11 +249,443 @@ class OrderStore:
             )
             connection.execute(
                 """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_couriers_phone_lookup
+                ON couriers (phone_lookup)
+                WHERE phone_lookup IS NOT NULL
+                """
+            )
+            connection.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_couriers_telegram_chat_id_lookup
+                ON couriers (telegram_chat_id_lookup)
+                WHERE telegram_chat_id_lookup IS NOT NULL
+                """
+            )
+            connection.execute(
+                """
                 UPDATE orders
                 SET status = 'Взят курьером'
                 WHERE courier_id IS NOT NULL AND status IN ('Новый', 'Назначен')
                 """
             )
+            connection.execute(
+                """
+                UPDATE orders
+                SET completed_at = ?
+                WHERE completed_at IS NULL
+                  AND status IN (
+                      'Доставлен', 'Доставлено', 'delivered', 'Delivered',
+                      'DELIVERED', 'Отменен', 'Отменён', 'отменен', 'отменён',
+                      'ОТМЕНЕН', 'ОТМЕНЁН', 'Cancelled', 'Canceled',
+                      'CANCELLED', 'CANCELED', 'cancelled', 'canceled'
+                  )
+                """,
+                (datetime.now(UTC).isoformat(),),
+            )
+        if self._needs_data_migration:
+            self._encrypt_existing_personal_data()
+        self.purge_expired_personal_data()
+
+    def _encrypt_existing_personal_data(self) -> None:
+        courier_fields = (
+            "name",
+            "phone",
+            "telegram_chat_id",
+            "telegram_user_id",
+            "telegram_username",
+        )
+        order_fields = (
+            "recipient",
+            "phone",
+            "street_address",
+            "floor",
+            "apartment",
+            "intercom",
+            "comment",
+            "latitude",
+            "longitude",
+        )
+        with self._connection() as connection:
+            connection.execute("PRAGMA journal_mode = DELETE")
+            connection.execute("BEGIN IMMEDIATE")
+            for row in connection.execute(
+                "SELECT id, " + ", ".join(courier_fields) + " FROM couriers"
+            ).fetchall():
+                values = {}
+                for field in courier_fields:
+                    value = row[field]
+                    if value is not None and str(value).startswith(
+                        ENCRYPTED_VALUE_PREFIX
+                    ):
+                        raise DataProtectionError(
+                            "Обнаружены зашифрованные данные без параметров "
+                            "шифрования. Миграция остановлена без изменений."
+                        )
+                    values[field] = self.data_cipher.encrypt(
+                        f"couriers.{field}", value
+                    )
+                connection.execute(
+                    """
+                    UPDATE couriers
+                    SET name = ?, phone = ?, telegram_chat_id = ?,
+                        telegram_user_id = ?, telegram_username = ?,
+                        phone_lookup = ?, telegram_chat_id_lookup = ?,
+                        telegram_user_id_lookup = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        values["name"],
+                        values["phone"],
+                        values["telegram_chat_id"],
+                        values["telegram_user_id"],
+                        values["telegram_username"],
+                        self.data_cipher.lookup("courier.phone", row["phone"]),
+                        self.data_cipher.lookup(
+                            "telegram.chat_id",
+                            row["telegram_chat_id"],
+                        ),
+                        self.data_cipher.lookup(
+                            "telegram.user_id",
+                            row["telegram_user_id"],
+                        ),
+                        row["id"],
+                    ),
+                )
+
+            for row in connection.execute(
+                "SELECT id, " + ", ".join(order_fields) + " FROM orders"
+            ).fetchall():
+                values = {}
+                for field in order_fields:
+                    value = row[field]
+                    if value is not None and str(value).startswith(
+                        ENCRYPTED_VALUE_PREFIX
+                    ):
+                        raise DataProtectionError(
+                            "Обнаружены зашифрованные данные без параметров "
+                            "шифрования. Миграция остановлена без изменений."
+                        )
+                    values[field] = self.data_cipher.encrypt(
+                        f"orders.{field}", value
+                    )
+                connection.execute(
+                    """
+                    UPDATE orders
+                    SET recipient = ?, phone = ?, street_address = ?,
+                        floor = ?, apartment = ?, intercom = ?, comment = ?,
+                        latitude = ?, longitude = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        values["recipient"],
+                        values["phone"],
+                        values["street_address"],
+                        values["floor"],
+                        values["apartment"],
+                        values["intercom"],
+                        values["comment"],
+                        values["latitude"],
+                        values["longitude"],
+                        row["id"],
+                    ),
+                )
+
+            for row in connection.execute(
+                "SELECT chat_id FROM telegram_link_attempts"
+            ).fetchall():
+                chat_id = str(row["chat_id"])
+                if chat_id.startswith("hmac:v1:"):
+                    continue
+                connection.execute(
+                    """
+                    UPDATE telegram_link_attempts
+                    SET chat_id = ? WHERE chat_id = ?
+                    """,
+                    (
+                        self.data_cipher.lookup("telegram.chat_id", chat_id),
+                        chat_id,
+                    ),
+                )
+
+            connection.execute(
+                """
+                INSERT INTO personal_data_protection (id, salt, verifier)
+                VALUES (1, ?, ?)
+                """,
+                (
+                    self.data_cipher_salt,
+                    self.data_cipher.make_verifier(),
+                ),
+            )
+
+        with self._connection() as connection:
+            connection.execute("VACUUM")
+        self._needs_data_migration = False
+
+    def _encrypt(self, context: str, value: object) -> str | None:
+        return self.data_cipher.encrypt(context, value)
+
+    def _decrypt(self, context: str, value: object) -> str | None:
+        return self.data_cipher.decrypt(context, value)
+
+    def _courier_lookup(self, field: str, value: object) -> str | None:
+        context = {
+            "phone": "courier.phone",
+            "telegram_chat_id": "telegram.chat_id",
+            "telegram_user_id": "telegram.user_id",
+        }[field]
+        return self.data_cipher.lookup(context, value)
+
+    def _decode_order_row(self, row) -> dict[str, object]:
+        result = dict(row)
+        for field in (
+            "recipient",
+            "phone",
+            "street_address",
+            "floor",
+            "apartment",
+            "intercom",
+            "comment",
+            "latitude",
+            "longitude",
+        ):
+            if field in result:
+                value = self._decrypt(f"orders.{field}", result[field])
+                if field in {"latitude", "longitude"}:
+                    result[field] = float(value) if value is not None else None
+                else:
+                    result[field] = value
+        for field, column in (
+            ("courier_name", "name"),
+            ("courier_phone", "phone"),
+            ("courier_telegram_chat_id", "telegram_chat_id"),
+            ("telegram_chat_id", "telegram_chat_id"),
+            ("telegram_user_id", "telegram_user_id"),
+            ("telegram_username", "telegram_username"),
+        ):
+            if field in result:
+                result[field] = self._decrypt(
+                    f"couriers.{column}", result[field]
+                )
+        return result
+
+    def _decode_courier_row(self, row) -> dict[str, object]:
+        result = dict(row)
+        for field in (
+            "name",
+            "phone",
+            "telegram_chat_id",
+            "telegram_user_id",
+            "telegram_username",
+        ):
+            if field in result:
+                result[field] = self._decrypt(
+                    f"couriers.{field}", result[field]
+                )
+        return result
+
+    def has_privacy_consent(
+        self, telegram_user_id: int | str, policy_version: str
+    ) -> bool:
+        user_lookup = self.data_cipher.lookup(
+            "telegram.user_id", str(telegram_user_id)
+        )
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM telegram_privacy_consents
+                WHERE user_lookup = ? AND policy_version = ?
+                """,
+                (user_lookup, policy_version),
+            ).fetchone()
+        return row is not None
+
+    def record_privacy_consent(
+        self, telegram_user_id: int | str, policy_version: str
+    ) -> None:
+        user_lookup = self.data_cipher.lookup(
+            "telegram.user_id", str(telegram_user_id)
+        )
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO telegram_privacy_consents (
+                    user_lookup, policy_version, accepted_at
+                ) VALUES (?, ?, ?)
+                """,
+                (
+                    user_lookup,
+                    policy_version,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+
+    def erase_telegram_user_data(
+        self, chat_id: int | str, telegram_user_id: int | str
+    ) -> bool:
+        chat_lookup = self._courier_lookup("telegram_chat_id", str(chat_id))
+        user_lookup = self._courier_lookup(
+            "telegram_user_id", str(telegram_user_id)
+        )
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            courier = connection.execute(
+                """
+                SELECT id FROM couriers
+                WHERE telegram_chat_id_lookup = ?
+                  AND telegram_user_id_lookup = ?
+                """,
+                (chat_lookup, user_lookup),
+            ).fetchone()
+            if courier is not None:
+                courier_id = int(courier["id"])
+                connection.execute(
+                    """
+                    UPDATE orders
+                    SET status = 'Новый', courier_id = NULL
+                    WHERE courier_id = ?
+                      AND status IN ('Взят курьером', 'Доставляется', 'Назначен')
+                    """,
+                    (courier_id,),
+                )
+                connection.execute(
+                    """
+                    UPDATE couriers
+                    SET name = ?, phone = ?, phone_lookup = NULL,
+                        telegram_chat_id = NULL, telegram_user_id = NULL,
+                        telegram_username = NULL, telegram_chat_id_lookup = NULL,
+                        telegram_user_id_lookup = NULL, link_code_hash = NULL,
+                        link_code_created_at = NULL, is_active = 0,
+                        archived_at = ?, personal_data_purged_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        self._encrypt("couriers.name", "Данные удалены"),
+                        self._encrypt("couriers.phone", ""),
+                        datetime.now(UTC).isoformat(),
+                        datetime.now(UTC).isoformat(),
+                        courier_id,
+                    ),
+                )
+            connection.execute(
+                "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
+                (chat_lookup,),
+            )
+            connection.execute(
+                "DELETE FROM telegram_privacy_consents WHERE user_lookup = ?",
+                (user_lookup,),
+            )
+        return courier is not None
+
+    def purge_expired_personal_data(self, retention_days: int = 90) -> dict[str, int]:
+        if (
+            isinstance(retention_days, bool)
+            or not isinstance(retention_days, int)
+            or retention_days < 1
+        ):
+            raise ValueError("Срок хранения должен быть положительным числом дней.")
+
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(days=retention_days)).isoformat()
+        purged_at = now.isoformat()
+        blank_order_fields = {
+            field: self._encrypt(f"orders.{field}", "")
+            for field in (
+                "recipient",
+                "phone",
+                "street_address",
+                "floor",
+                "apartment",
+                "intercom",
+                "comment",
+            )
+        }
+        deleted_courier_rows = 0
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            deleted_orders = connection.execute(
+                """
+                UPDATE orders
+                SET recipient = ?, phone = ?, street_address = ?, floor = ?,
+                    apartment = ?, intercom = ?, comment = ?,
+                    latitude = NULL, longitude = NULL,
+                    personal_data_purged_at = ?
+                WHERE status IN (
+                    'Доставлен', 'Доставлено', 'delivered', 'Delivered',
+                    'DELIVERED', 'Отменен', 'Отменён', 'отменен', 'отменён',
+                    'ОТМЕНЕН', 'ОТМЕНЁН', 'Cancelled', 'Canceled',
+                    'CANCELLED', 'CANCELED', 'cancelled', 'canceled'
+                )
+                  AND COALESCE(
+                      julianday(completed_at),
+                      julianday(order_date)
+                  ) <= julianday(?)
+                  AND personal_data_purged_at IS NULL
+                """,
+                (
+                    blank_order_fields["recipient"],
+                    blank_order_fields["phone"],
+                    blank_order_fields["street_address"],
+                    blank_order_fields["floor"],
+                    blank_order_fields["apartment"],
+                    blank_order_fields["intercom"],
+                    blank_order_fields["comment"],
+                    purged_at,
+                    cutoff,
+                ),
+            ).rowcount
+
+            archived_couriers = connection.execute(
+                """
+                SELECT id, telegram_chat_id_lookup, telegram_user_id_lookup
+                FROM couriers
+                WHERE is_active = 0
+                  AND archived_at IS NOT NULL
+                  AND julianday(archived_at) <= julianday(?)
+                  AND personal_data_purged_at IS NULL
+                """,
+                (cutoff,),
+            ).fetchall()
+            for courier in archived_couriers:
+                courier_id = int(courier["id"])
+                connection.execute(
+                    """
+                    UPDATE couriers
+                    SET name = ?, phone = ?, phone_lookup = NULL,
+                        telegram_chat_id = NULL, telegram_user_id = NULL,
+                        telegram_username = NULL, telegram_chat_id_lookup = NULL,
+                        telegram_user_id_lookup = NULL, link_code_hash = NULL,
+                        link_code_created_at = NULL, personal_data_purged_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        self._encrypt("couriers.name", "Данные удалены"),
+                        self._encrypt("couriers.phone", ""),
+                        purged_at,
+                        courier_id,
+                    ),
+                )
+                if courier["telegram_chat_id_lookup"] is not None:
+                    connection.execute(
+                        "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
+                        (courier["telegram_chat_id_lookup"],),
+                    )
+                if courier["telegram_user_id_lookup"] is not None:
+                    connection.execute(
+                        """
+                        DELETE FROM telegram_privacy_consents
+                        WHERE user_lookup = ?
+                        """,
+                        (
+                            courier["telegram_user_id_lookup"],
+                        ),
+                    )
+                deleted_courier_rows += 1
+
+        return {
+            "orders": deleted_orders,
+            "couriers": deleted_courier_rows,
+        }
 
     def create_order(
         self,
@@ -221,21 +748,21 @@ class OrderStore:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    recipient,
-                    phone,
-                    street_address,
-                    floor.strip(),
-                    apartment.strip(),
-                    intercom.strip(),
+                    self._encrypt("orders.recipient", recipient),
+                    self._encrypt("orders.phone", phone),
+                    self._encrypt("orders.street_address", street_address),
+                    self._encrypt("orders.floor", floor.strip()),
+                    self._encrypt("orders.apartment", apartment.strip()),
+                    self._encrypt("orders.intercom", intercom.strip()),
                     order_date.isoformat() if isinstance(order_date, date) else order_date,
                     delivery_time,
                     delivery_time_end,
-                    comment.strip(),
+                    self._encrypt("orders.comment", comment.strip()),
                     zone_id,
                     zone_source,
                     zone_detection_status,
-                    latitude,
-                    longitude,
+                    self._encrypt("orders.latitude", latitude),
+                    self._encrypt("orders.longitude", longitude),
                 ),
             )
             order_id = cursor.lastrowid
@@ -273,7 +800,7 @@ class OrderStore:
                 """,
                 (requested_date,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._decode_order_row(row) for row in rows]
 
     def get_order_counts(self, order_date: date | str) -> dict[str, int]:
         requested_date = (
@@ -333,7 +860,7 @@ class OrderStore:
                 """,
                 (requested_date,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._decode_order_row(row) for row in rows]
 
     def get_order(self, order_id: int) -> dict[str, object] | None:
         with self._connection() as connection:
@@ -349,7 +876,7 @@ class OrderStore:
                 """,
                 (order_id,),
             ).fetchone()
-        return dict(row) if row is not None else None
+        return self._decode_order_row(row) if row is not None else None
 
     def delete_order(self, order_id: int) -> None:
         if (
@@ -435,19 +962,25 @@ class OrderStore:
             order = connection.execute(
                 """
                 SELECT courier_id, zone_id, status, zone_source,
-                       zone_detection_status, street_address, latitude, longitude
+                       zone_detection_status, street_address, latitude, longitude,
+                       personal_data_purged_at
                 FROM orders WHERE id = ?
                 """,
                 (order_id,),
             ).fetchone()
             if order is None:
                 raise LookupError("Заказ не найден.")
+            if order["personal_data_purged_at"] is not None:
+                raise ValueError(
+                    "Персональные данные заказа удалены по сроку хранения; "
+                    "изменить эту запись нельзя."
+                )
 
             courier_id = None
             if courier_phone is not None:
                 courier = connection.execute(
-                    "SELECT id, is_active FROM couriers WHERE phone = ?",
-                    (courier_phone,),
+                    "SELECT id, is_active FROM couriers WHERE phone_lookup = ?",
+                    (self._courier_lookup("phone", courier_phone.strip()),),
                 ).fetchone()
                 if courier is None:
                     raise ValueError("Курьер с таким номером не найден.")
@@ -471,7 +1004,10 @@ class OrderStore:
             status = order["status"]
             if courier_changed:
                 status = "Взят курьером" if courier_id is not None else "Новый"
-            address_changed = street_address != order["street_address"]
+            original_address = self._decrypt(
+                "orders.street_address", order["street_address"]
+            )
+            address_changed = street_address != original_address
             zone_source = order["zone_source"]
             zone_detection_status = order["zone_detection_status"]
             if zone_changed:
@@ -497,22 +1033,26 @@ class OrderStore:
                 WHERE id = ?
                 """,
                 (
-                    recipient,
-                    phone,
-                    street_address,
-                    floor,
-                    apartment,
-                    intercom,
+                    self._encrypt("orders.recipient", recipient),
+                    self._encrypt("orders.phone", phone),
+                    self._encrypt("orders.street_address", street_address),
+                    self._encrypt("orders.floor", floor),
+                    self._encrypt("orders.apartment", apartment),
+                    self._encrypt("orders.intercom", intercom),
                     normalized_order_date,
                     delivery_time,
                     delivery_time_end,
-                    comment,
+                    self._encrypt("orders.comment", comment),
                     courier_id,
                     zone_id,
                     zone_source,
                     zone_detection_status,
-                    None if address_changed else order["latitude"],
-                    None if address_changed else order["longitude"],
+                    None
+                    if address_changed
+                    else order["latitude"],
+                    None
+                    if address_changed
+                    else order["longitude"],
                     status,
                     order_id,
                 ),
@@ -549,7 +1089,7 @@ class OrderStore:
                 LEFT JOIN couriers AS c
                     ON c.id = a.courier_id AND c.is_active = 1
                 WHERE z.is_active = 1
-                ORDER BY z.name, c.name, c.id
+                ORDER BY z.name, z.id, c.id
                 """
             ).fetchall()
 
@@ -570,6 +1110,13 @@ class OrderStore:
                         "name": row["courier_name"],
                     }
                 )
+        for zone in zones:
+            zone["couriers"].sort(
+                key=lambda courier: (
+                    str(courier["name"]).casefold(),
+                    int(courier["id"]),
+                )
+            )
         return zones
 
     def replace_delivery_zones(
@@ -691,8 +1238,15 @@ class OrderStore:
         try:
             with self._connection() as connection:
                 cursor = connection.execute(
-                    "INSERT INTO couriers (name, phone) VALUES (?, ?)",
-                    (name, phone),
+                    """
+                    INSERT INTO couriers (name, phone, phone_lookup)
+                    VALUES (?, ?, ?)
+                    """,
+                    (
+                        self._encrypt("couriers.name", name),
+                        self._encrypt("couriers.phone", phone),
+                        self._courier_lookup("phone", phone),
+                    ),
                 )
                 return cursor.lastrowid
         except sqlite3.IntegrityError as error:
@@ -706,7 +1260,8 @@ class OrderStore:
                 """
                 SELECT c.id, c.name, c.phone, c.telegram_chat_id,
                        c.telegram_user_id, c.telegram_username,
-                       c.is_active, GROUP_CONCAT(z.id) AS zone_ids
+                       c.is_active, c.personal_data_purged_at,
+                       GROUP_CONCAT(z.id) AS zone_ids
                 FROM couriers AS c
                 LEFT JOIN courier_zone_assignments AS a ON a.courier_id = c.id
                 LEFT JOIN delivery_zones AS z
@@ -719,13 +1274,16 @@ class OrderStore:
             ).fetchall()
         couriers = []
         for row in rows:
-            courier = dict(row)
+            courier = self._decode_courier_row(row)
             courier["zone_ids"] = (
                 [int(zone_id) for zone_id in row["zone_ids"].split(",")]
                 if row["zone_ids"]
                 else []
             )
             couriers.append(courier)
+        couriers.sort(
+            key=lambda courier: (str(courier["name"]).casefold(), int(courier["id"]))
+        )
         return couriers
 
     def archive_courier(self, courier_id: int) -> None:
@@ -740,10 +1298,10 @@ class OrderStore:
                 """
                 UPDATE couriers
                 SET is_active = 0, link_code_hash = NULL,
-                    link_code_created_at = NULL
+                    link_code_created_at = NULL, archived_at = ?
                 WHERE id = ? AND is_active = 1
                 """,
-                (courier_id,),
+                (datetime.now(UTC).isoformat(), courier_id),
             )
             if cursor.rowcount == 0:
                 raise LookupError("Активный курьер не найден.")
@@ -756,10 +1314,24 @@ class OrderStore:
         ):
             raise ValueError("Некорректный курьер.")
         with self._connection() as connection:
+            courier = connection.execute(
+                """
+                SELECT personal_data_purged_at
+                FROM couriers WHERE id = ? AND is_active = 0
+                """,
+                (courier_id,),
+            ).fetchone()
+            if courier is None:
+                raise LookupError("Архивный курьер не найден.")
+            if courier["personal_data_purged_at"] is not None:
+                raise LookupError(
+                    "Данные курьера уже удалены по сроку хранения; "
+                    "восстановить эту запись нельзя."
+                )
             cursor = connection.execute(
                 """
                 UPDATE couriers
-                SET is_active = 1
+                SET is_active = 1, archived_at = NULL
                 WHERE id = ? AND is_active = 0
                 """,
                 (courier_id,),
@@ -778,16 +1350,27 @@ class OrderStore:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             courier = connection.execute(
-                "SELECT telegram_chat_id FROM couriers WHERE id = ?",
+                """
+                SELECT telegram_chat_id_lookup, telegram_user_id_lookup
+                FROM couriers WHERE id = ?
+                """,
                 (courier_id,),
             ).fetchone()
             if courier is None:
                 raise LookupError("Курьер не найден.")
 
-            if courier["telegram_chat_id"] is not None:
+            if courier["telegram_chat_id_lookup"] is not None:
                 connection.execute(
                     "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
-                    (courier["telegram_chat_id"],),
+                    (courier["telegram_chat_id_lookup"],),
+                )
+            if courier["telegram_user_id_lookup"] is not None:
+                connection.execute(
+                    """
+                    DELETE FROM telegram_privacy_consents
+                    WHERE user_lookup = ?
+                    """,
+                    (courier["telegram_user_id_lookup"],),
                 )
             connection.execute(
                 """
@@ -914,11 +1497,23 @@ class OrderStore:
                     """
                     UPDATE couriers
                     SET telegram_chat_id = ?, telegram_user_id = ?,
-                        telegram_username = ?, link_code_hash = NULL,
+                        telegram_username = ?, telegram_chat_id_lookup = ?,
+                        telegram_user_id_lookup = ?, link_code_hash = NULL,
                         link_code_created_at = NULL
                     WHERE id = ?
                     """,
-                    (str(chat_id), str(telegram_user_id), username, courier["id"]),
+                    (
+                        self._encrypt("couriers.telegram_chat_id", str(chat_id)),
+                        self._encrypt(
+                            "couriers.telegram_user_id", str(telegram_user_id)
+                        ),
+                        self._encrypt("couriers.telegram_username", username),
+                        self._courier_lookup("telegram_chat_id", str(chat_id)),
+                        self._courier_lookup(
+                            "telegram_user_id", str(telegram_user_id)
+                        ),
+                        courier["id"],
+                    ),
                 )
         except sqlite3.IntegrityError as error:
             raise ValueError(
@@ -932,22 +1527,23 @@ class OrderStore:
             row = connection.execute(
                 """
                 SELECT id, name, phone, telegram_user_id, telegram_username
-                FROM couriers WHERE telegram_chat_id = ?
+                FROM couriers WHERE telegram_chat_id_lookup = ?
                 """,
-                (str(chat_id),),
+                (self._courier_lookup("telegram_chat_id", str(chat_id)),),
             ).fetchone()
-        return dict(row) if row is not None else None
+        return self._decode_courier_row(row) if row is not None else None
 
     def telegram_link_lockout_remaining(self, chat_id: int | str) -> int | None:
         now = datetime.now(UTC)
         chat_key = str(chat_id)
+        chat_lookup = self.data_cipher.lookup("telegram.chat_id", chat_key)
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT window_started_at, blocked_until
                 FROM telegram_link_attempts WHERE chat_id = ?
                 """,
-                (chat_key,),
+                (chat_lookup,),
             ).fetchone()
             if row is None:
                 return None
@@ -956,7 +1552,7 @@ class OrderStore:
             if now - window_started_at >= timedelta(minutes=15):
                 connection.execute(
                     "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
-                    (chat_key,),
+                    (chat_lookup,),
                 )
                 return None
 
@@ -967,7 +1563,7 @@ class OrderStore:
             if remaining <= 0:
                 connection.execute(
                     "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
-                    (chat_key,),
+                    (chat_lookup,),
                 )
                 return None
             return math.ceil(remaining / 60)
@@ -977,13 +1573,14 @@ class OrderStore:
     ) -> tuple[int, int | None]:
         now = datetime.now(UTC)
         chat_key = str(chat_id)
+        chat_lookup = self.data_cipher.lookup("telegram.chat_id", chat_key)
         with self._connection() as connection:
             row = connection.execute(
                 """
                 SELECT failed_attempts, window_started_at
                 FROM telegram_link_attempts WHERE chat_id = ?
                 """,
-                (chat_key,),
+                (chat_lookup,),
             ).fetchone()
 
             if row is None or now - datetime.fromisoformat(
@@ -1003,7 +1600,7 @@ class OrderStore:
                 ) VALUES (?, ?, ?, ?)
                 """,
                 (
-                    chat_key,
+                    chat_lookup,
                     attempts,
                     window_started_at.isoformat(),
                     blocked_until.isoformat() if blocked_until else None,
@@ -1017,7 +1614,11 @@ class OrderStore:
         with self._connection() as connection:
             connection.execute(
                 "DELETE FROM telegram_link_attempts WHERE chat_id = ?",
-                (str(chat_id),),
+                (
+                    self.data_cipher.lookup(
+                        "telegram.chat_id", str(chat_id)
+                    ),
+                ),
             )
 
     def list_current_orders_for_telegram(
@@ -1037,7 +1638,7 @@ class OrderStore:
                 FROM orders AS o
                 JOIN couriers AS c ON c.id = o.courier_id
                 LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
-                WHERE c.telegram_chat_id = ?
+                WHERE c.telegram_chat_id_lookup = ?
                   AND o.order_date >= ?
                   AND o.status NOT IN (
                       'delivered', 'Delivered', 'DELIVERED',
@@ -1050,9 +1651,12 @@ class OrderStore:
                   )
                 ORDER BY o.order_date, o.delivery_time, o.id
                 """,
-                (str(chat_id), requested_date),
+                (
+                    self._courier_lookup("telegram_chat_id", str(chat_id)),
+                    requested_date,
+                ),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._decode_order_row(row) for row in rows]
 
     def assign_courier(self, order_id: int, courier_phone: str | None) -> None:
         with self._connection() as connection:
@@ -1067,8 +1671,8 @@ class OrderStore:
             courier_id = None
             if courier_phone is not None:
                 courier = connection.execute(
-                    "SELECT id, is_active FROM couriers WHERE phone = ?",
-                    (courier_phone,),
+                    "SELECT id, is_active FROM couriers WHERE phone_lookup = ?",
+                    (self._courier_lookup("phone", courier_phone.strip()),),
                 ).fetchone()
                 if courier is None:
                     raise ValueError("Курьер с таким номером не найден.")
@@ -1116,8 +1720,8 @@ class OrderStore:
             courier_id = None
             if courier_phone is not None:
                 courier = connection.execute(
-                    "SELECT id, is_active FROM couriers WHERE phone = ?",
-                    (courier_phone,),
+                    "SELECT id, is_active FROM couriers WHERE phone_lookup = ?",
+                    (self._courier_lookup("phone", courier_phone.strip()),),
                 ).fetchone()
                 if courier is None:
                     raise ValueError("Курьер с таким номером не найден.")
@@ -1270,6 +1874,8 @@ class OrderStore:
                 """
                 SELECT o.*, c.id AS assigned_courier_id,
                        c.telegram_chat_id, c.telegram_user_id,
+                       c.telegram_chat_id_lookup,
+                       c.telegram_user_id_lookup,
                        c.name AS courier_name, c.phone AS courier_phone,
                        z.name AS zone_name
                 FROM orders AS o
@@ -1281,16 +1887,18 @@ class OrderStore:
             ).fetchone()
             if (
                 row is None
-                or row["telegram_chat_id"] != str(chat_id)
-                or row["telegram_user_id"] != str(telegram_user_id)
+                or row["telegram_chat_id_lookup"]
+                != self._courier_lookup("telegram_chat_id", str(chat_id))
+                or row["telegram_user_id_lookup"]
+                != self._courier_lookup("telegram_user_id", str(telegram_user_id))
             ):
                 raise ValueError("Этот заказ не назначен вашему аккаунту.")
 
             current_status = row["status"]
             if current_status == status:
-                return {"changed": False, "order": dict(row)}
+                return {"changed": False, "order": self._decode_order_row(row)}
             if current_status == "Доставлен" and status == "Доставляется":
-                return {"changed": False, "order": dict(row)}
+                return {"changed": False, "order": self._decode_order_row(row)}
 
             allowed_next_status = {
                 "Взят курьером": "Доставляется",
@@ -1299,14 +1907,16 @@ class OrderStore:
             if allowed_next_status != status:
                 raise ValueError("Заказ больше не доступен для изменения.")
 
-            delivered_at = (
-                datetime.now().astimezone().isoformat()
-                if status == "Доставлен"
-                else row["delivered_at"]
-            )
+            completed_at = row["completed_at"]
+            if status == "Доставлен":
+                completed_at = datetime.now(UTC).isoformat()
             connection.execute(
-                "UPDATE orders SET status = ?, delivered_at = ? WHERE id = ?",
-                (status, delivered_at, order_id),
+                """
+                UPDATE orders
+                SET status = ?, delivered_at = ?, completed_at = ?
+                WHERE id = ?
+                """,
+                (status, completed_at, completed_at, order_id),
             )
             updated = connection.execute(
                 """
@@ -1319,7 +1929,7 @@ class OrderStore:
                 """,
                 (order_id,),
             ).fetchone()
-        return {"changed": True, "order": dict(updated)}
+        return {"changed": True, "order": self._decode_order_row(updated)}
 
     def list_courier_delivery_history(
         self,
@@ -1345,7 +1955,7 @@ class OrderStore:
                 """,
                 (courier_id, requested_date),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._decode_order_row(row) for row in rows]
 
     def save_courier_delivery_amounts(
         self,
