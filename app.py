@@ -11,7 +11,7 @@ import webbrowser
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
-from tkinter import BooleanVar, messagebox, simpledialog
+from tkinter import BooleanVar, TclError, messagebox, simpledialog
 
 import customtkinter as ctk
 import requests
@@ -912,7 +912,6 @@ class App(ctk.CTk):
             ),
             variable=recipient_consent,
             text_color=TEXT_COLOR,
-            wraplength=440,
         ).grid(row=17, column=0, sticky="w", pady=(0, 8))
 
         error_label = ctk.CTkLabel(
@@ -2139,7 +2138,28 @@ class App(ctk.CTk):
 
     def _close_side_panel(self):
         if self._side_panel is not None and self._side_panel.winfo_exists():
-            self._side_panel.destroy()
+            panel = self._side_panel
+            self._side_panel = None
+
+            def prepare_partially_created_checkboxes(widget):
+                try:
+                    children = widget.winfo_children()
+                except TclError:
+                    return
+                for child in children:
+                    if isinstance(child, ctk.CTkCheckBox):
+                        if not hasattr(child, "_variable"):
+                            child._variable = None
+                        if not hasattr(child, "_font"):
+                            child._font = None
+                        if not hasattr(child, "_text_label"):
+                            child._text_label = None
+                    prepare_partially_created_checkboxes(child)
+
+            prepare_partially_created_checkboxes(panel)
+            panel.destroy()
+        else:
+            self._side_panel = None
         self._side_panel = None
 
     def _resize_side_panel(self, event):
