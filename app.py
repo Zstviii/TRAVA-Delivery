@@ -1,5 +1,4 @@
 import calendar
-from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import queue
@@ -8,6 +7,7 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -24,6 +24,7 @@ from Module.app_settings import (
     save_app_settings,
 )
 from Module.data_protection import DataProtectionError
+from Module.navigation_links import build_navigation_links
 from Module.order_processing import (
     ADDRESS_PREFIX,
     ORDER_COLUMN_HEADERS,
@@ -31,7 +32,6 @@ from Module.order_processing import (
     filter_orders,
     prepare_orders,
 )
-from Module.navigation_links import build_navigation_links
 from Module.order_storage import OrderStore
 from Module.telegram_bot import (
     TelegramAPIError,
