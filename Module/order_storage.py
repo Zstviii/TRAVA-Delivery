@@ -203,6 +203,12 @@ class OrderStore:
                     connection.execute(
                         f"ALTER TABLE orders ADD COLUMN {name} {declaration}"
                     )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_orders_order_date
+                ON orders (order_date)
+                """
+            )
 
             courier_columns = {
                 row["name"]

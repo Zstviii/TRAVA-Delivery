@@ -846,6 +846,18 @@ class OrderStoreTests(unittest.TestCase):
         migrated_store = OrderStore(
             legacy_database_path, passphrase=TEST_PASSPHRASE
         )
+        with closing(sqlite3.connect(legacy_database_path)) as connection:
+            query_plan = connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT id FROM orders WHERE order_date = ?
+                """,
+                ("2026-11-27",),
+            ).fetchall()
+        self.assertTrue(
+            any("idx_orders_order_date" in row[3] for row in query_plan),
+            query_plan,
+        )
         saved = migrated_store.list_orders(date(2026, 11, 27))[0]
         self.assertEqual(saved["status"], "Взят курьером")
         self.assertEqual(saved["courier_name"], "Старый курьер")
