@@ -1,6 +1,7 @@
 import tempfile
+import threading
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -89,6 +90,250 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(bot.florist_telegram_ids, {"67890", "99999"})
         self.assertNotIn("12345", bot.florist_sessions)
         self.assertIn("67890", bot.florist_sessions)
+
+    def test_new_and_recent_florist_sessions_are_not_expired(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        update = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "/neworder",
+            }
+        }
+
+        with (
+            patch.object(bot, "_api_call") as api_call,
+            patch("Module.telegram_bot._utc_now", return_value=now),
+        ):
+            bot._handle_update(update)
+            self.assertEqual(
+                bot.florist_sessions["12345"]["last_activity"],
+                now,
+            )
+            bot.florist_sessions["67890"] = {
+                "step": "phone",
+                "data": {"recipient": "Получатель"},
+                "last_activity": now - timedelta(minutes=29),
+            }
+            api_call.reset_mock()
+            bot._expire_florist_sessions(now)
+
+        self.assertEqual(set(bot.florist_sessions), {"12345", "67890"})
+        api_call.assert_not_called()
+
+    def test_idle_florist_session_is_expired_and_notified(self):
+        bot = TelegramBot("test-token", self.store)
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions["12345"] = {
+            "step": "phone",
+            "data": {"recipient": "Получатель"},
+            "last_activity": now - timedelta(minutes=31),
+        }
+
+        with patch.object(bot, "_api_call") as api_call:
+            bot._expire_florist_sessions(now)
+
+        self.assertNotIn("12345", bot.florist_sessions)
+        api_call.assert_called_once_with(
+            "sendMessage",
+            {
+                "chat_id": "12345",
+                "text": (
+                    "Время заполнения заказа истекло. Чтобы начать заново, "
+                    "нажмите «Создать заказ» или отправьте /neworder."
+                ),
+            },
+        )
+
+    def test_florist_session_expires_at_30_minutes_of_inactivity(self):
+        bot = TelegramBot("test-token", self.store)
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions["12345"] = {
+            "step": "phone",
+            "data": {"recipient": "Получатель"},
+            "last_activity": now - timedelta(minutes=30),
+        }
+
+        with patch.object(bot, "_api_call"):
+            bot._expire_florist_sessions(now)
+
+        self.assertNotIn("12345", bot.florist_sessions)
+
+    def test_expiring_florist_session_does_not_remove_other_sessions(self):
+        bot = TelegramBot("test-token", self.store)
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions = {
+            "12345": {
+                "step": "phone",
+                "data": {"recipient": "Устаревший"},
+                "last_activity": now - timedelta(minutes=31),
+            },
+            "67890": {
+                "step": "phone",
+                "data": {"recipient": "Активный"},
+                "last_activity": now - timedelta(minutes=5),
+            },
+        }
+
+        with patch.object(bot, "_api_call"):
+            bot._expire_florist_sessions(now)
+
+        self.assertEqual(set(bot.florist_sessions), {"67890"})
+        self.assertEqual(
+            bot.florist_sessions["67890"]["data"]["recipient"],
+            "Активный",
+        )
+
+    def test_polling_expires_idle_florist_sessions_without_new_messages(self):
+        bot = TelegramBot("test-token", self.store)
+        now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions["12345"] = {
+            "step": "phone",
+            "data": {"recipient": "Получатель"},
+            "last_activity": now - timedelta(minutes=31),
+        }
+        stop_event = threading.Event()
+
+        def api_call(method, _payload=None):
+            if method == "getMe":
+                return {"username": "trava_bot"}
+            if method == "getUpdates":
+                stop_event.set()
+                return []
+            self.fail(f"Unexpected Telegram API method: {method}")
+
+        with (
+            patch.object(bot, "_api_call", side_effect=api_call),
+            patch.object(bot, "_send_message") as send_message,
+            patch("Module.telegram_bot._utc_now", return_value=now),
+        ):
+            bot.run(stop_event, Mock())
+
+        self.assertNotIn("12345", bot.florist_sessions)
+        send_message.assert_called_once()
+        self.assertIn("истекло", send_message.call_args.args[1])
+
+    def test_florist_message_refreshes_session_activity(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        last_activity = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        current_time = last_activity + timedelta(minutes=29)
+        bot.florist_sessions["12345"] = {
+            "step": "recipient",
+            "data": {},
+            "last_activity": last_activity,
+        }
+        update = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "Получатель",
+            }
+        }
+
+        with (
+            patch.object(bot, "_api_call"),
+            patch("Module.telegram_bot._utc_now", return_value=current_time),
+        ):
+            bot._handle_update(update)
+
+        self.assertEqual(
+            bot.florist_sessions["12345"]["last_activity"],
+            current_time,
+        )
+
+    def test_florist_command_refreshes_session_activity_before_dispatch(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        last_activity = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        current_time = last_activity + timedelta(minutes=29)
+        bot.florist_sessions["12345"] = {
+            "step": "recipient",
+            "data": {},
+            "last_activity": last_activity,
+        }
+        update = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "/privacy",
+            }
+        }
+
+        with (
+            patch.object(bot, "_api_call"),
+            patch("Module.telegram_bot._utc_now", return_value=current_time),
+        ):
+            bot._handle_update(update)
+
+        self.assertEqual(
+            bot.florist_sessions["12345"]["last_activity"],
+            current_time,
+        )
+
+    def test_expired_florist_can_start_a_new_order(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        current_time = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions["12345"] = {
+            "step": "phone",
+            "data": {"recipient": "Старые данные"},
+            "last_activity": current_time - timedelta(minutes=31),
+        }
+        update = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "/neworder",
+            }
+        }
+
+        with (
+            patch.object(bot, "_api_call") as api_call,
+            patch("Module.telegram_bot._utc_now", return_value=current_time),
+        ):
+            bot._handle_update(update)
+
+        session = bot.florist_sessions["12345"]
+        self.assertEqual(session["step"], "customer_consent")
+        self.assertEqual(session["data"], {})
+        self.assertEqual(session["last_activity"], current_time)
+        messages = [
+            call.args[1]["text"]
+            for call in api_call.call_args_list
+            if call.args[0] == "sendMessage"
+        ]
+        self.assertTrue(any("истекло" in message for message in messages))
+        self.assertTrue(any("получите согласие" in message for message in messages))
+        self.assertEqual(self.store.list_orders(date.today()), [])
+
+    def test_florist_can_cancel_an_active_order_form(self):
+        bot = TelegramBot("test-token", self.store)
+        bot.florist_telegram_ids = {"12345"}
+        current_time = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+        bot.florist_sessions["12345"] = {
+            "step": "phone",
+            "data": {"recipient": "Получатель"},
+            "last_activity": current_time,
+        }
+        update = {
+            "message": {
+                "chat": {"id": 12345, "type": "private"},
+                "from": {"id": 12345},
+                "text": "/cancel",
+            }
+        }
+
+        with (
+            patch.object(bot, "_api_call") as api_call,
+            patch("Module.telegram_bot._utc_now", return_value=current_time),
+        ):
+            bot._handle_update(update)
+
+        self.assertNotIn("12345", bot.florist_sessions)
+        self.assertIn("отменено", api_call.call_args.args[1]["text"])
 
     def test_unconsented_user_is_shown_privacy_notice_before_bot_actions(self):
         bot = TelegramBot("test-token", self.store)
@@ -192,6 +437,7 @@ class TelegramBotTests(unittest.TestCase):
                 bot.florist_sessions["12345"]["step"],
                 "customer_consent",
             )
+            self.assertEqual(self.store.list_orders(date.today()), [])
             callback_message = {
                 "message_id": 22,
                 "chat": {"id": 12345, "type": "private"},
@@ -698,6 +944,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(orders[0]["recipient"], "Получатель")
         self.assertEqual(orders[0]["street_address"], "Киров, Ленина, 10")
         self.assertEqual(orders[0]["order_no"], "ORD-000001")
+        self.assertNotIn("12345", bot.florist_sessions)
 
     def test_florist_can_create_order_with_delivery_time_interval(self):
         bot = TelegramBot("test-token", self.store)

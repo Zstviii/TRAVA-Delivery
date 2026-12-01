@@ -22,6 +22,7 @@ ORDERS_BUTTON = "Заказы"
 CREATE_ORDER_BUTTON = "Создать заказ"
 MESSAGE_LIMIT = 3500
 PRIVACY_POLICY_VERSION = "v1"
+FLORIST_SESSION_TIMEOUT = timedelta(minutes=30)
 PRIVACY_POLICY_TEXT = (
     "Политика обработки данных Trava (черновик)\n\n"
     "Оператор: [укажите наименование/ФИО, адрес и ИНН]. "
@@ -43,6 +44,10 @@ PRIVACY_POLICY_TEXT = (
     "контакту. Перед передачей данных получателя оператор должен получить "
     "его согласие. Политика v1."
 )
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class TelegramConflictError(RuntimeError):
@@ -139,6 +144,8 @@ class TelegramBot:
                     "getUpdates",
                     {"offset": self.offset, "timeout": 25},
                 )
+                if not updates:
+                    self._expire_florist_sessions()
                 if not connected:
                     label = (
                         f"Telegram подключён: @{bot_username}"
@@ -173,6 +180,7 @@ class TelegramBot:
                 stop_event.wait(5)
 
     def _handle_update(self, update: Mapping[str, object]) -> None:
+        self._expire_florist_sessions()
         callback_query = update.get("callback_query")
         if isinstance(callback_query, Mapping):
             self._handle_callback_query(callback_query)
@@ -196,6 +204,11 @@ class TelegramBot:
             return
         if chat.get("type") != "private":
             return
+
+        if str(user_id) in self.florist_telegram_ids:
+            session = self.florist_sessions.get(str(chat_id))
+            if session is not None:
+                session["last_activity"] = _utc_now()
 
         parts = text.strip().split(maxsplit=1)
         command = parts[0].split("@", maxsplit=1)[0].lower() if parts else ""
@@ -336,6 +349,24 @@ class TelegramBot:
             "Для просмотра заказов используйте кнопку «Заказы».",
         )
 
+    def _expire_florist_sessions(self, now: datetime | None = None) -> None:
+        current_time = now or _utc_now()
+        for chat_id, session in tuple(self.florist_sessions.items()):
+            last_activity = session.get("last_activity")
+            if (
+                isinstance(last_activity, datetime)
+                and last_activity.tzinfo is not None
+                and current_time - last_activity < FLORIST_SESSION_TIMEOUT
+            ):
+                continue
+
+            self.florist_sessions.pop(chat_id, None)
+            self._send_message(
+                chat_id,
+                "Время заполнения заказа истекло. Чтобы начать заново, "
+                "нажмите «Создать заказ» или отправьте /neworder.",
+            )
+
     @staticmethod
     def _florist_keyboard() -> dict[str, object]:
         return {
@@ -362,6 +393,7 @@ class TelegramBot:
     def _handle_florist_message(self, chat_id: int | str, text: str) -> None:
         key = str(chat_id)
         value = text.strip()
+        session = self.florist_sessions.get(key)
         if value.casefold() in {ORDERS_BUTTON.casefold(), "/orders"}:
             orders = self.order_store.list_unassigned_orders()
             self._send_message(
@@ -378,6 +410,7 @@ class TelegramBot:
             self.florist_sessions[key] = {
                 "step": "customer_consent",
                 "data": {},
+                "last_activity": _utc_now(),
             }
             self._send_message(
                 chat_id,
@@ -404,7 +437,6 @@ class TelegramBot:
                 },
             )
             return
-        session = self.florist_sessions.get(key)
         if session is None:
             self._send_message(chat_id, "Нажмите «Создать заказ», чтобы начать. Для отмены отправьте /cancel.", reply_markup=self._florist_keyboard())
             return
@@ -619,6 +651,11 @@ class TelegramBot:
         return {"inline_keyboard": buttons}
 
     def _handle_florist_callback(self, callback_id: object, chat_id: int | str, message_id: int, data: str) -> None:
+        key = str(chat_id)
+        session = self.florist_sessions.get(key)
+        if session is not None:
+            session["last_activity"] = _utc_now()
+
         if data == "florist:orders":
             try:
                 orders = self.order_store.list_unassigned_orders()
@@ -667,8 +704,6 @@ class TelegramBot:
             )
             return
 
-        key = str(chat_id)
-        session = self.florist_sessions.get(key)
         if data == "florist:customer_consent":
             if session is None or session.get("step") != "customer_consent":
                 self._api_call(
