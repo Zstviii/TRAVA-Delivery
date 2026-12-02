@@ -6,6 +6,10 @@
 {% if notice == "order-created" %}<p class="notice">Заказ создан.</p>{% endif %}
 {% if notice == "assignment-updated" %}<p class="notice">Назначение курьера обновлено.</p>{% endif %}
 {% if notice == "status-updated" %}<p class="notice">Статус заказа обновлён.</p>{% endif %}
+{% if notice == "order-deleted" %}<p class="notice">Заказ удалён.</p>{% endif %}
+{% if current_user.role == "admin" %}
+<section><a href="{{ url_for('zones_page') }}">Зоны доставки</a> · <a href="{{ url_for('zones_map_page') }}">Карта зон</a></section>
+{% endif %}
 <section>
     <form class="inline" method="get" action="{{ url_for('dashboard') }}">
         <label>Дата доставки
@@ -13,12 +17,19 @@
         </label>
         <button type="submit">Показать</button>
     </form>
+    <label>Поиск в заказах выбранной даты
+        <input id="order-search" type="search" autocomplete="off" placeholder="Номер, получатель, телефон или адрес">
+    </label>
 </section>
 {% if not is_courier %}
 <section>
     <h2>Новый заказ</h2>
-    <form class="grid" method="post" action="{{ url_for('create_order_page') }}">
+    <form id="create-order-form" class="grid" method="post" action="{{ url_for('create_order_page') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="latitude">
+        <input type="hidden" name="longitude">
+        <input type="hidden" name="zone_source">
+        <input type="hidden" name="zone_detection_status" value="unavailable">
         <label>Получатель
             <input name="recipient" required maxlength="200">
         </label>
@@ -26,8 +37,12 @@
             <input name="phone" required maxlength="64">
         </label>
         <label>Адрес
-            <input name="street_address" required maxlength="500">
+            <input id="street-address" name="street_address" required maxlength="500">
         </label>
+        <div>
+            <button id="resolve-address" class="secondary" type="button">Проверить адрес и определить зону</button>
+            <span id="address-resolution-status" class="muted" aria-live="polite"></span>
+        </div>
         <label>Дата доставки
             <input type="date" name="order_date" value="{{ selected_date }}" required>
         </label>
@@ -46,6 +61,14 @@
         <label>Домофон
             <input name="intercom" maxlength="64">
         </label>
+        <label>Зона доставки
+            <select id="order-zone-id" name="zone_id">
+                <option value="">Не указана</option>
+                {% for zone in zones %}
+                <option value="{{ zone.id }}">{{ zone.name }}</option>
+                {% endfor %}
+            </select>
+        </label>
         <label style="grid-column: 1 / -1;">Комментарий
             <textarea name="comment" maxlength="2000"></textarea>
         </label>
@@ -54,10 +77,11 @@
 </section>
 {% endif %}
 <section>
-    <h2>Активные заказы · {{ selected_date }}</h2>
+    <h2>Заказы · {{ selected_date }}</h2>
+    <p>Всего: {{ order_counts.total }} · Доставлено: {{ order_counts.delivered }}</p>
     <div class="order-grid">
     {% for order in orders %}
-        <article class="card">
+        <article class="card" data-order-search="{{ order.order_no }} {{ order.recipient }} {{ order.phone }} {{ order.street_address }} {{ order.courier_name }} {{ order.comment }}">
             <h3>{{ order.order_no }} · {{ order.recipient }}</h3>
             <p><strong>{{ order.status }}</strong></p>
             <p>{{ order.phone }}<br>{{ order.street_address }}</p>
@@ -67,6 +91,9 @@
             <p>Доставка: {{ order.delivery_time or "без времени" }}{% if order.delivery_time_end %}–{{ order.delivery_time_end }}{% endif %}</p>
             {% if order.comment %}<p>{{ order.comment }}</p>{% endif %}
             <p>Курьер: {{ order.courier_name or "не назначен" }}</p>
+            {% if order.navigation_links %}
+            <p>{% for label, url in order.navigation_links.items() %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
+            {% endif %}
             {% if is_courier and order.status == "Взят курьером" %}
             <form method="post" action="{{ url_for('update_courier_order_page', order_id=order.id) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -80,6 +107,7 @@
                 <button type="submit">Отметить доставленным</button>
             </form>
             {% elif not is_courier %}
+            <p><a href="{{ url_for('edit_order_page', order_id=order.id) }}">Редактировать</a> · <a href="{{ url_for('confirm_delete_order_page', order_id=order.id) }}">Удалить</a></p>
             <form class="inline" method="post" action="{{ url_for('assign_order_page', order_id=order.id) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <label>Назначить курьера

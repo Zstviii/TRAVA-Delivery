@@ -6,8 +6,15 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from Module.order_storage import OrderStore
-from Module.web_app import CSRF_COOKIE, SESSION_COOKIE, create_app, main
+from Module.order_storage import DATABASE_PATH, OrderStore
+from Module.web_app import (
+    CSRF_COOKIE,
+    SESSION_COOKIE,
+    WEB_DATABASE_PATH,
+    _build_parser,
+    create_app,
+    main,
+)
 from Module.web_auth import WebAuthStore
 
 
@@ -91,6 +98,34 @@ class WebAppTests(unittest.TestCase):
         self.assertTrue(session_cookie.http_only)
         self.assertEqual(session_cookie.same_site, "Lax")
 
+    def test_admin_can_edit_and_delete_orders(self):
+        order_id = self.create_order("Перед изменением")
+        csrf_token = self.login(self.client, "owner", ADMIN_PASSWORD)
+
+        updated = self.client.put(
+            f"/api/orders/{order_id}",
+            json={
+                "recipient": "После изменения",
+                "phone": "+7 900 000-00-01",
+                "street_address": "Новая улица, 2",
+                "order_date": date.today().isoformat(),
+                "delivery_time": "12:30",
+                "delivery_time_end": "13:30",
+                "zone_id": "",
+            },
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json["order"]["recipient"], "После изменения")
+        self.assertEqual(updated.json["order"]["delivery_time_end"], "13:30")
+
+        deleted = self.client.delete(
+            f"/api/orders/{order_id}",
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(deleted.status_code, 200)
+        self.assertIsNone(self.order_store.get_order(order_id))
+
     def test_florist_cannot_manage_user_accounts(self):
         self.auth_store.create_user(
             "florist", STAFF_PASSWORD, "florist"
@@ -141,6 +176,182 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(updated.status_code, 200)
         self.assertEqual(updated.json["order"]["status"], "Доставляется")
 
+    def test_admin_can_create_courier_and_archive_revokes_its_web_account(self):
+        admin_csrf = self.login(self.client, "owner", ADMIN_PASSWORD)
+        courier_response = self.client.post(
+            "/api/admin/couriers",
+            json={"name": "Вера", "phone": "+7 911 111-11-11"},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(courier_response.status_code, 201)
+        courier_id = courier_response.json["courier"]["id"]
+        user = self.auth_store.create_user(
+            "vera", STAFF_PASSWORD, "courier", courier_id
+        )
+
+        courier_client = self.app.test_client()
+        self.login(courier_client, "vera", STAFF_PASSWORD)
+        self.assertEqual(courier_client.get("/api/orders").status_code, 200)
+
+        archived = self.client.patch(
+            f"/api/admin/couriers/{courier_id}/active",
+            json={"is_active": False},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(archived.status_code, 200)
+        self.assertFalse(archived.json["courier"]["is_active"])
+        self.assertEqual(courier_client.get("/api/orders").status_code, 401)
+        self.assertFalse(self.auth_store.get_user(user["id"])["is_active"])
+        rejected_reactivation = self.client.patch(
+            f"/api/admin/users/{user['id']}/active",
+            json={"is_active": True},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(rejected_reactivation.status_code, 400)
+        restored = self.client.patch(
+            f"/api/admin/couriers/{courier_id}/active",
+            json={"is_active": True},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(restored.status_code, 200)
+        reactivated = self.client.patch(
+            f"/api/admin/users/{user['id']}/active",
+            json={"is_active": True},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(reactivated.status_code, 200)
+
+    def test_assignment_and_courier_status_create_private_notifications(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        self.auth_store.create_user(
+            "vera", STAFF_PASSWORD, "courier", courier_id
+        )
+        order_id = self.create_order("Не показывать в уведомлении")
+        admin_csrf = self.login(self.client, "owner", ADMIN_PASSWORD)
+
+        assigned = self.client.patch(
+            f"/api/orders/{order_id}/assignment",
+            json={"courier_phone": "+7 911 111-11-11"},
+            headers={"X-CSRF-Token": admin_csrf},
+        )
+        self.assertEqual(assigned.status_code, 200)
+
+        courier_client = self.app.test_client()
+        courier_csrf = self.login(courier_client, "vera", STAFF_PASSWORD)
+        notifications = courier_client.get("/api/notifications")
+        self.assertEqual(notifications.json["unread_count"], 1)
+        self.assertIn(
+            "назначен вам",
+            notifications.json["notifications"][0]["body"],
+        )
+        self.assertNotIn(
+            "Не показывать",
+            notifications.json["notifications"][0]["body"],
+        )
+        notification_id = notifications.json["notifications"][0]["id"]
+        marked = courier_client.patch(
+            f"/api/notifications/{notification_id}/read",
+            headers={"X-CSRF-Token": courier_csrf},
+        )
+        self.assertEqual(marked.status_code, 200)
+
+        status_response = courier_client.patch(
+            f"/api/orders/{order_id}/status",
+            json={"status": "Доставляется"},
+            headers={"X-CSRF-Token": courier_csrf},
+        )
+        self.assertEqual(status_response.status_code, 200)
+        admin_notifications = self.client.get("/api/notifications")
+        self.assertEqual(admin_notifications.json["unread_count"], 1)
+        self.assertEqual(
+            admin_notifications.json["notifications"][0]["title"],
+            "Обновлён статус заказа",
+        )
+
+    def test_admin_can_manage_zones_from_web(self):
+        csrf_token = self.login(self.client, "owner", ADMIN_PASSWORD)
+        map_page = self.client.get("/zones/map")
+        self.assertEqual(map_page.status_code, 200)
+        map_script = self.client.get("/static/zones-map.js")
+        self.assertEqual(map_script.status_code, 200)
+        self.assertIn(b"/api/admin/zones", map_script.data)
+        self.assertIn("https://unpkg.com", map_page.headers["Content-Security-Policy"])
+        map_script.close()
+        map_page.close()
+
+        zone_response = self.client.put(
+            "/api/admin/zones",
+            json={
+                "zones": [
+                    {
+                        "name": "Центр",
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [
+                                [
+                                    [49.0, 58.0],
+                                    [50.0, 58.0],
+                                    [50.0, 59.0],
+                                    [49.0, 59.0],
+                                ]
+                            ],
+                        },
+                    }
+                ]
+            },
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(zone_response.status_code, 200)
+        self.assertEqual(zone_response.json["zones"][0]["name"], "Центр")
+        self.assertEqual(self.client.get("/zones").status_code, 200)
+
+    def test_admin_can_record_courier_history_payments(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        order_id = self.create_order("Доставленный заказ")
+        self.order_store.assign_courier(order_id, "+7 911 111-11-11")
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставляется"
+        )
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставлен"
+        )
+        csrf_token = self.login(self.client, "owner", ADMIN_PASSWORD)
+
+        history = self.client.get(
+            f"/couriers/{courier_id}/history?date={date.today().isoformat()}"
+        )
+        self.assertEqual(history.status_code, 200)
+        self.assertIn("Доставленный заказ".encode(), history.data)
+
+        saved = self.client.post(
+            f"/couriers/{courier_id}/history/amounts",
+            data={
+                "csrf_token": csrf_token,
+                "delivery_date": date.today().isoformat(),
+                f"amount_{order_id}": "250,50",
+            },
+        )
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(
+            self.order_store.get_order(order_id)["delivery_fee_kopecks"],
+            25_050,
+        )
+
+        paid = self.client.post(
+            f"/couriers/{courier_id}/history/{order_id}/payment",
+            data={
+                "csrf_token": csrf_token,
+                "delivery_date": date.today().isoformat(),
+                "is_paid": "true",
+            },
+        )
+        self.assertEqual(paid.status_code, 302)
+        self.assertTrue(self.order_store.get_order(order_id)["is_paid"])
+
     def test_browser_login_renders_local_order_dashboard(self):
         login_page = self.client.get("/login")
         self.assertEqual(login_page.status_code, 200)
@@ -168,6 +379,11 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(result, 1)
         open_store.assert_not_called()
         self.assertIn("только на localhost", error_output.getvalue())
+
+    def test_web_uses_a_separate_database_by_default(self):
+        args = _build_parser().parse_args(["run"])
+        self.assertNotEqual(WEB_DATABASE_PATH, DATABASE_PATH)
+        self.assertEqual(args.database, WEB_DATABASE_PATH)
 
 
 if __name__ == "__main__":

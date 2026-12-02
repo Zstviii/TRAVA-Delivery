@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Редактировать заказ · TRAVA{% endblock %}
+{% block content %}
+<h1>Редактировать заказ {{ order.order_no }}</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<form class="grid" method="post" action="{{ url_for('save_order_page', order_id=order.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Получатель
+        <input name="recipient" value="{{ order.recipient }}" required maxlength="200">
+    </label>
+    <label>Телефон
+        <input name="phone" value="{{ order.phone }}" required maxlength="64">
+    </label>
+    <label>Адрес
+        <input name="street_address" value="{{ order.street_address }}" required maxlength="500">
+    </label>
+    <label>Дата доставки
+        <input type="date" name="order_date" value="{{ order.order_date }}" required>
+    </label>
+    <label>Время с
+        <input type="time" name="delivery_time" value="{{ order.delivery_time }}">
+    </label>
+    <label>Время до
+        <input type="time" name="delivery_time_end" value="{{ order.delivery_time_end }}">
+    </label>
+    <label>Этаж
+        <input name="floor" value="{{ order.floor }}" maxlength="32">
+    </label>
+    <label>Квартира
+        <input name="apartment" value="{{ order.apartment }}" maxlength="32">
+    </label>
+    <label>Домофон
+        <input name="intercom" value="{{ order.intercom }}" maxlength="64">
+    </label>
+    <label>Курьер
+        <select name="courier_phone">
+            <option value="">Не назначен</option>
+            {% for courier in couriers %}
+            <option value="{{ courier.phone }}" {% if order.courier_phone == courier.phone %}selected{% endif %}>{{ courier.name }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label>Зона доставки
+        <select name="zone_id">
+            <option value="">Не указана</option>
+            {% for zone in zones %}
+            <option value="{{ zone.id }}" {% if order.zone_id == zone.id %}selected{% endif %}>{{ zone.name }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label style="grid-column: 1 / -1;">Комментарий
+        <textarea name="comment" maxlength="2000">{{ order.comment }}</textarea>
+    </label>
+    <div>
+        <button type="submit">Сохранить</button>
+        <a href="{{ url_for('dashboard', date=order.order_date) }}">Отмена</a>
+    </div>
+</form>
+{% endblock %}

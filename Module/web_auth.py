@@ -81,12 +81,27 @@ class WebAuthStore:
                     token_hash TEXT PRIMARY KEY,
                     expires_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS web_notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL
+                        REFERENCES web_users(id) ON DELETE CASCADE,
+                    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    read_at TEXT
+                );
                 CREATE INDEX IF NOT EXISTS idx_web_sessions_user
                     ON web_sessions(user_id);
                 CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
                     ON web_sessions(expires_at);
                 CREATE INDEX IF NOT EXISTS idx_web_login_tokens_expiry
                     ON web_login_tokens(expires_at);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_web_users_courier
+                    ON web_users(courier_id)
+                    WHERE role = 'courier' AND courier_id IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_web_notifications_user
+                    ON web_notifications(user_id, created_at);
                 """
             )
 
@@ -463,13 +478,27 @@ class WebAuthStore:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT id, role, is_active FROM web_users WHERE id = ?",
+                """
+                SELECT id, role, courier_id, is_active
+                FROM web_users WHERE id = ?
+                """,
                 (user_id,),
             ).fetchone()
             if row is None:
                 raise LookupError("Пользователь не найден.")
             if not is_active and user_id == actor_id:
                 raise ValueError("Нельзя отключить собственную учётную запись.")
+            if is_active and row["role"] == "courier":
+                courier = connection.execute(
+                    """
+                    SELECT 1 FROM couriers WHERE id = ? AND is_active = 1
+                    """,
+                    (row["courier_id"],),
+                ).fetchone()
+                if courier is None:
+                    raise ValueError(
+                        "Сначала восстановите профиль курьера."
+                    )
             if not is_active and row["role"] == "admin" and row["is_active"]:
                 active_admins = connection.execute(
                     """
@@ -490,3 +519,143 @@ class WebAuthStore:
                     "DELETE FROM web_sessions WHERE user_id = ?",
                     (user_id,),
                 )
+
+    def deactivate_courier_accounts(self, courier_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                DELETE FROM web_sessions
+                WHERE user_id IN (
+                    SELECT id FROM web_users
+                    WHERE role = 'courier' AND courier_id = ?
+                )
+                """,
+                (courier_id,),
+            )
+            connection.execute(
+                """
+                UPDATE web_users SET is_active = 0
+                WHERE role = 'courier' AND courier_id = ?
+                """,
+                (courier_id,),
+            )
+
+    def delete_courier_accounts(self, courier_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "DELETE FROM web_users WHERE role = 'courier' AND courier_id = ?",
+                (courier_id,),
+            )
+
+    def create_notification(
+        self,
+        user_id: int,
+        title: str,
+        body: str,
+        *,
+        order_id: int | None = None,
+    ) -> int:
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+            or not isinstance(title, str)
+            or not title.strip()
+            or len(title) > 160
+            or not isinstance(body, str)
+            or not body.strip()
+            or len(body) > 500
+        ):
+            raise ValueError("Некорректное уведомление.")
+        now = datetime.now(UTC).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM web_notifications WHERE created_at < ?",
+                ((datetime.now(UTC) - timedelta(days=180)).isoformat(),),
+            )
+            cursor = connection.execute(
+                """
+                INSERT INTO web_notifications (
+                    user_id, order_id, title, body, created_at
+                )
+                SELECT id, ?, ?, ?, ?
+                FROM web_users WHERE id = ? AND is_active = 1
+                """,
+                (order_id, title.strip(), body.strip(), now, user_id),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError("Активная учётная запись не найдена.")
+            return int(cursor.lastrowid)
+
+    def list_notifications(
+        self,
+        user_id: int,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+            or isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= 100
+        ):
+            raise ValueError("Некорректный запрос уведомлений.")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, order_id, title, body, created_at, read_at
+                FROM web_notifications
+                WHERE user_id = ?
+                ORDER BY id DESC LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_notification_read(self, notification_id: int, user_id: int) -> None:
+        if (
+            isinstance(notification_id, bool)
+            or not isinstance(notification_id, int)
+            or notification_id <= 0
+            or isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+        ):
+            raise ValueError("Некорректный идентификатор уведомления.")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE web_notifications SET read_at = ?
+                WHERE id = ? AND user_id = ? AND read_at IS NULL
+                """,
+                (
+                    datetime.now(UTC).isoformat(),
+                    notification_id,
+                    user_id,
+                ),
+            )
+            if cursor.rowcount == 0:
+                exists = connection.execute(
+                    """
+                    SELECT 1 FROM web_notifications
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (notification_id, user_id),
+                ).fetchone()
+                if exists is None:
+                    raise LookupError("Уведомление не найдено.")
+
+    def unread_notification_count(self, user_id: int) -> int:
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(*) AS count FROM web_notifications
+                WHERE user_id = ? AND read_at IS NULL
+                """,
+                (user_id,),
+            ).fetchone()
+        return int(row["count"])

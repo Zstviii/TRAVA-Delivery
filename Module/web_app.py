@@ -1,9 +1,11 @@
 import argparse
 import getpass
+import math
 import os
 import sqlite3
 import sys
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -21,14 +23,18 @@ from flask import (
 )
 from werkzeug.exceptions import HTTPException
 
-from Module.data_protection import InvalidPassphraseError
+from Module.address_lookup import resolve_delivery_address
+from Module.data_protection import DataProtectionError
+from Module.navigation_links import build_navigation_links
 from Module.order_storage import DATABASE_PATH, OrderStore
+from Module.web_migration import import_legacy_database
 from Module.web_auth import WebAuthStore
 
 
 SESSION_COOKIE = "trava_session"
 CSRF_COOKIE = "trava_csrf"
 LOGIN_CSRF_COOKIE = "trava_login_csrf"
+WEB_DATABASE_PATH = DATABASE_PATH.with_name("trava_web.sqlite3")
 ORDER_FIELDS = (
     "id",
     "order_no",
@@ -78,7 +84,10 @@ def _error(message: str, status: int, code: str | None = None):
 
 
 def _public_order(order: dict[str, object]) -> dict[str, object]:
-    return {field: order.get(field) for field in ORDER_FIELDS}
+    return {
+        **{field: order.get(field) for field in ORDER_FIELDS},
+        "navigation_links": build_navigation_links(order),
+    }
 
 
 def _read_object_json() -> dict[str, Any]:
@@ -113,6 +122,54 @@ def _create_order_values(payload: dict[str, Any]) -> dict[str, object]:
         order_date = date.fromisoformat(raw_date)
     except ValueError as error:
         raise ValueError("Некорректная дата заказа.") from error
+    raw_zone_id = payload.get("zone_id", "")
+    if raw_zone_id in (None, ""):
+        zone_id = None
+    else:
+        try:
+            zone_id = int(raw_zone_id)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Некорректная зона доставки.") from error
+        if zone_id <= 0:
+            raise ValueError("Некорректная зона доставки.")
+    coordinates = {}
+    for field, minimum, maximum in (
+        ("latitude", -90, 90),
+        ("longitude", -180, 180),
+    ):
+        raw_value = payload.get(field)
+        if raw_value in (None, ""):
+            coordinates[field] = None
+            continue
+        try:
+            coordinate = float(raw_value)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Некорректные координаты адреса.") from error
+        if not math.isfinite(coordinate) or not minimum <= coordinate <= maximum:
+            raise ValueError("Координаты адреса вне допустимого диапазона.")
+        coordinates[field] = coordinate
+    if (coordinates["latitude"] is None) != (
+        coordinates["longitude"] is None
+    ):
+        raise ValueError("Нужно передать обе координаты адреса.")
+    zone_source = payload.get("zone_source") or None
+    if zone_source is not None and (
+        not isinstance(zone_source, str)
+        or zone_source not in {"auto", "manual"}
+    ):
+        raise ValueError("Некорректный источник зоны доставки.")
+    zone_detection_status = payload.get(
+        "zone_detection_status", "unavailable"
+    )
+    if not isinstance(zone_detection_status, str) or zone_detection_status not in {
+        "unavailable", "low_accuracy", "outside", "ambiguous", "matched",
+        "manual", "unassigned",
+    }:
+        raise ValueError("Некорректный результат определения зоны.")
+    if zone_id is not None and zone_source is None:
+        zone_source = "manual"
+        if zone_detection_status == "unavailable":
+            zone_detection_status = "manual"
     return {
         "recipient": _text_field(payload, "recipient", required=True, maximum=200),
         "phone": _text_field(payload, "phone", required=True, maximum=64),
@@ -128,7 +185,59 @@ def _create_order_values(payload: dict[str, Any]) -> dict[str, object]:
             payload, "delivery_time_end", maximum=5
         ),
         "comment": _text_field(payload, "comment", maximum=2000),
+        "zone_id": zone_id,
+        "zone_source": zone_source,
+        "zone_detection_status": zone_detection_status,
+        **coordinates,
     }
+
+
+def _update_order_values(payload: dict[str, Any]) -> dict[str, object]:
+    values = _create_order_values(payload)
+    for field in (
+        "zone_source",
+        "zone_detection_status",
+        "latitude",
+        "longitude",
+    ):
+        values.pop(field)
+    courier_phone = payload.get("courier_phone", "")
+    if not isinstance(courier_phone, str) or len(courier_phone) > 64:
+        raise ValueError("Некорректный номер курьера.")
+    values["courier_phone"] = courier_phone.strip() or None
+    return values
+
+
+def _parse_payment_amount(value: str) -> int | None:
+    normalized = value.strip().replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    if not normalized:
+        return None
+    if len(normalized) > 24:
+        raise ValueError("Сумма превышает допустимую длину.")
+    try:
+        amount = Decimal(normalized)
+    except InvalidOperation as error:
+        raise ValueError("Введите сумму числом, например 250 или 250,50.") from error
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Сумма должна быть неотрицательным числом.")
+    if amount > Decimal("9999999.99"):
+        raise ValueError("Максимальная сумма за заказ — 9 999 999,99 ₽.")
+    try:
+        has_excess_precision = amount != amount.quantize(Decimal("0.01"))
+    except InvalidOperation as error:
+        raise ValueError(
+            "Укажите сумму не более чем с двумя знаками после запятой."
+        ) from error
+    if has_excess_precision:
+        raise ValueError("Укажите не более двух знаков после запятой.")
+    return int(amount * 100)
+
+
+def _format_payment_amount(amount_kopecks: int | None) -> str:
+    if amount_kopecks is None:
+        return ""
+    rubles, kopecks = divmod(amount_kopecks, 100)
+    return f"{rubles:,}".replace(",", " ") + f",{kopecks:02d}"
 
 
 def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
@@ -147,14 +256,44 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             else ""
         )
 
+    @app.context_processor
+    def inject_template_context():
+        user = getattr(g, "current_user", None)
+        notifications = (
+            auth_store.list_notifications(int(user["id"]), limit=10)
+            if user is not None
+            else []
+        )
+        return {
+            "current_user": user,
+            "csrf_token": getattr(g, "csrf_token", ""),
+            "role_labels": ROLE_LABELS,
+            "notification_items": notifications,
+            "unread_notification_count": (
+                auth_store.unread_notification_count(int(user["id"]))
+                if user is not None
+                else 0
+            ),
+        }
+
     @app.after_request
     def set_security_headers(response):
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "form-action 'self'; frame-ancestors 'none'; "
-            "base-uri 'self'; object-src 'none'"
-        )
+        if request.path == "/zones/map":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                "script-src 'self' https://unpkg.com; "
+                "style-src 'self' 'unsafe-inline' https://unpkg.com; "
+                "img-src 'self' data: https://*.tile.openstreetmap.org; "
+                "connect-src 'self'; form-action 'self'; "
+                "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+            )
+        else:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "form-action 'self'; frame-ancestors 'none'; "
+                "base-uri 'self'; object-src 'none'"
+            )
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "same-origin"
@@ -208,6 +347,51 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         if not csrf_is_valid():
             return _error("CSRF-проверка не пройдена.", 400, "csrf_failed")
         return None
+
+    def notify_users(
+        users: list[dict[str, object]],
+        title: str,
+        body: str,
+        order_id: int,
+    ) -> None:
+        for user in users:
+            if user["is_active"]:
+                auth_store.create_notification(
+                    int(user["id"]),
+                    title,
+                    body,
+                    order_id=order_id,
+                )
+
+    def notify_courier_assignment(order: dict[str, object]) -> None:
+        courier_id = order.get("courier_id")
+        if courier_id is None:
+            return
+        users = [
+            user
+            for user in auth_store.list_users()
+            if user["role"] == "courier"
+            and user["courier_id"] == courier_id
+        ]
+        notify_users(
+            users,
+            "Назначен заказ",
+            f"Заказ {order['order_no']} назначен вам.",
+            int(order["id"]),
+        )
+
+    def notify_staff_status(order: dict[str, object]) -> None:
+        users = [
+            user
+            for user in auth_store.list_users()
+            if user["role"] in {"admin", "florist"}
+        ]
+        notify_users(
+            users,
+            "Обновлён статус заказа",
+            f"Заказ {order['order_no']}: {order['status']}.",
+            int(order["id"]),
+        )
 
     def set_auth_cookies(response, session_token: str, csrf_token: str):
         response.set_cookie(
@@ -270,6 +454,10 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         else:
             orders = order_store.list_orders(selected_date)
             couriers = order_store.list_couriers()
+        for order in orders:
+            order["navigation_links"] = build_navigation_links(order)
+        zones = order_store.list_delivery_zones()
+        order_counts = order_store.get_order_counts(selected_date)
         return (
             render_template(
                 "dashboard.html",
@@ -278,6 +466,8 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
                 selected_date=selected_date.isoformat(),
                 orders=orders,
                 couriers=couriers,
+                zones=zones,
+                order_counts=order_counts,
                 is_courier=is_courier,
                 role_labels=ROLE_LABELS,
                 error=error,
@@ -388,6 +578,52 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
     def api_me():
         return jsonify(user=g.current_user, csrf_token=g.csrf_token)
 
+    @app.get("/api/notifications")
+    @login_required
+    def api_list_notifications():
+        return jsonify(
+            notifications=auth_store.list_notifications(
+                int(g.current_user["id"]), limit=50
+            ),
+            unread_count=auth_store.unread_notification_count(
+                int(g.current_user["id"])
+            ),
+        )
+
+    @app.patch("/api/notifications/<int:notification_id>/read")
+    @login_required
+    def api_mark_notification_read(notification_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            auth_store.mark_notification_read(
+                notification_id,
+                int(g.current_user["id"]),
+            )
+        except LookupError:
+            return jsonify(error="not_found"), 404
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(status="ok")
+
+    @app.post("/notifications/<int:notification_id>/read")
+    @login_required
+    def mark_notification_read_page(notification_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            auth_store.mark_notification_read(
+                notification_id,
+                int(g.current_user["id"]),
+            )
+        except LookupError:
+            return _error("Уведомление не найдено.", 404)
+        except ValueError as error:
+            return _error(str(error), 400)
+        return redirect(url_for("dashboard"))
+
     @app.get("/api/orders")
     @roles_required("admin", "florist", "courier")
     def api_list_orders():
@@ -406,6 +642,45 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         else:
             orders = order_store.list_orders(selected_date)
         return jsonify(orders=[_public_order(order) for order in orders])
+
+    @app.post("/api/address/resolve")
+    @roles_required("admin", "florist")
+    def api_resolve_address():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            address = _text_field(
+                body, "address", required=True, maximum=500
+            )
+            result = resolve_delivery_address(
+                address,
+                order_store.detect_delivery_zone,
+            )
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except RuntimeError as error:
+            return jsonify(error=str(error)), 502
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        zone = next(
+            (
+                item
+                for item in order_store.list_delivery_zones()
+                if item["id"] == result.zone_id
+            ),
+            None,
+        )
+        return jsonify(
+            address=result.normalized_address,
+            latitude=result.latitude,
+            longitude=result.longitude,
+            zone_id=result.zone_id,
+            zone_name=zone["name"] if zone else None,
+            zone_source="auto" if result.zone_id is not None else None,
+            zone_detection_status=result.zone_detection_status,
+        )
 
     @app.post("/api/orders")
     @roles_required("admin", "florist")
@@ -439,12 +714,57 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return jsonify(error="not_found"), 404
         return jsonify(order=_public_order(order))
 
+    @app.put("/api/orders/<int:order_id>")
+    @roles_required("admin", "florist")
+    def api_update_order(order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        previous = order_store.get_order(order_id)
+        if previous is None:
+            return jsonify(error="not_found"), 404
+        try:
+            payload = _read_object_json()
+            courier_changed = order_store.update_order(
+                order_id,
+                **_update_order_values(payload),
+            )
+        except LookupError:
+            return jsonify(error="not_found"), 404
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        order = order_store.get_order(order_id)
+        if order is None:
+            return jsonify(error="not_found"), 404
+        if courier_changed:
+            notify_courier_assignment(order)
+        return jsonify(order=_public_order(order))
+
+    @app.delete("/api/orders/<int:order_id>")
+    @roles_required("admin", "florist")
+    def api_delete_order(order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            order_store.delete_order(order_id)
+        except LookupError:
+            return jsonify(error="not_found"), 404
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(status="deleted")
+
     @app.patch("/api/orders/<int:order_id>/assignment")
     @roles_required("admin", "florist")
     def api_assign_order(order_id: int):
         csrf_error = require_csrf()
         if csrf_error is not None:
             return csrf_error
+        previous = order_store.get_order(order_id)
+        if previous is None:
+            return jsonify(error="not_found"), 404
         try:
             payload = _read_object_json()
             courier_phone = payload.get("courier_phone")
@@ -462,6 +782,8 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         order = order_store.get_order(order_id)
         if order is None:
             return jsonify(error="not_found"), 404
+        if previous.get("courier_id") != order.get("courier_id"):
+            notify_courier_assignment(order)
         return jsonify(order=_public_order(order))
 
     @app.patch("/api/orders/<int:order_id>/status")
@@ -486,6 +808,8 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return jsonify(error=str(error)), 400
         except HTTPException as error:
             return _error(error.description, error.code)
+        if result["changed"]:
+            notify_staff_status(result["order"])
         return jsonify(
             changed=result["changed"],
             order=_public_order(result["order"]),
@@ -502,10 +826,219 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             ]
         )
 
+    @app.get("/api/admin/zones")
+    @roles_required("admin")
+    def api_list_admin_zones():
+        return jsonify(zones=order_store.list_delivery_zones())
+
+    @app.put("/api/admin/zones")
+    @roles_required("admin")
+    def api_replace_admin_zones():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            zones = body.get("zones")
+            if not isinstance(zones, list):
+                raise ValueError("Ожидался список зон.")
+            saved_zones = order_store.replace_delivery_zones(zones)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(zones=saved_zones)
+
+    @app.put("/api/admin/zones/<int:zone_id>/couriers")
+    @roles_required("admin")
+    def api_set_zone_couriers(zone_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            courier_ids = body.get("courier_ids")
+            if not isinstance(courier_ids, list):
+                raise ValueError("Ожидался список курьеров.")
+            order_store.set_zone_couriers(zone_id, courier_ids)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(status="ok")
+
+    @app.get("/api/admin/couriers/<int:courier_id>/history")
+    @roles_required("admin")
+    def api_courier_history(courier_id: int):
+        raw_date = request.args.get("date", date.today().isoformat())
+        try:
+            selected_date = date.fromisoformat(raw_date)
+        except ValueError:
+            return jsonify(error="invalid_date"), 400
+        if not any(
+            int(item["id"]) == courier_id
+            for item in order_store.list_couriers(include_archived=True)
+        ):
+            return jsonify(error="not_found"), 404
+        orders = order_store.list_courier_delivery_history(
+            courier_id, selected_date
+        )
+        return jsonify(
+            delivery_date=selected_date.isoformat(),
+            orders=[_public_order(order) | {
+                "delivered_at": order["delivered_at"],
+                "delivery_fee_kopecks": order["delivery_fee_kopecks"],
+                "is_paid": bool(order["is_paid"]),
+                "paid_at": order["paid_at"],
+            } for order in orders],
+        )
+
+    @app.put("/api/admin/couriers/<int:courier_id>/history/amounts")
+    @roles_required("admin")
+    def api_save_courier_amounts(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            raw_date = body.get("delivery_date")
+            if not isinstance(raw_date, str):
+                raise ValueError("Укажите дату доставки.")
+            delivery_date = date.fromisoformat(raw_date)
+            raw_amounts = body.get("amounts")
+            if not isinstance(raw_amounts, dict):
+                raise ValueError("Ожидался список сумм по заказам.")
+            amounts = {}
+            for raw_order_id, amount in raw_amounts.items():
+                order_id = int(raw_order_id)
+                if (
+                    order_id <= 0
+                    or isinstance(amount, bool)
+                    or (amount is not None and not isinstance(amount, int))
+                ):
+                    raise ValueError("Некорректная сумма или заказ.")
+                amounts[order_id] = amount
+            order_store.save_courier_delivery_amounts(
+                courier_id, delivery_date, amounts
+            )
+        except (TypeError, ValueError) as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(status="ok")
+
+    @app.patch(
+        "/api/admin/couriers/<int:courier_id>/orders/<int:order_id>/payment"
+    )
+    @roles_required("admin")
+    def api_set_courier_payment(courier_id: int, order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            is_paid = body.get("is_paid")
+            if not isinstance(is_paid, bool):
+                raise ValueError("Укажите статус оплаты.")
+            order_store.set_courier_delivery_paid(
+                order_id, courier_id, is_paid
+            )
+        except (ValueError, LookupError) as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(status="ok")
+
     @app.get("/api/admin/users")
     @roles_required("admin")
     def api_list_users():
         return jsonify(users=auth_store.list_users())
+
+    @app.get("/api/admin/couriers")
+    @roles_required("admin")
+    def api_list_admin_couriers():
+        return jsonify(
+            couriers=[
+                {
+                    "id": courier["id"],
+                    "name": courier["name"],
+                    "phone": courier["phone"],
+                    "is_active": bool(courier["is_active"]),
+                }
+                for courier in order_store.list_couriers(include_archived=True)
+            ]
+        )
+
+    @app.post("/api/admin/couriers")
+    @roles_required("admin")
+    def api_create_courier():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            name = _text_field(body, "name", required=True, maximum=200)
+            phone = _text_field(body, "phone", required=True, maximum=64)
+            courier_id = order_store.add_courier(name, phone)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        couriers = order_store.list_couriers()
+        courier = next(
+            item for item in couriers if int(item["id"]) == courier_id
+        )
+        return jsonify(courier=courier), 201
+
+    @app.patch("/api/admin/couriers/<int:courier_id>/active")
+    @roles_required("admin")
+    def api_set_courier_active(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            is_active = body.get("is_active")
+            if not isinstance(is_active, bool):
+                raise ValueError("Статус курьера должен быть true или false.")
+            if is_active:
+                order_store.restore_courier(courier_id)
+            else:
+                auth_store.deactivate_courier_accounts(courier_id)
+                order_store.archive_courier(courier_id)
+        except (ValueError, LookupError) as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        courier = next(
+            (
+                item
+                for item in order_store.list_couriers(include_archived=True)
+                if int(item["id"]) == courier_id
+            ),
+            None,
+        )
+        if courier is None:
+            return jsonify(error="not_found"), 404
+        return jsonify(courier=courier)
+
+    @app.delete("/api/admin/couriers/<int:courier_id>")
+    @roles_required("admin")
+    def api_delete_courier(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        if not any(
+            int(item["id"]) == courier_id
+            for item in order_store.list_couriers(include_archived=True)
+        ):
+            return jsonify(error="not_found"), 404
+        auth_store.delete_courier_accounts(courier_id)
+        try:
+            order_store.delete_courier(courier_id)
+        except (ValueError, LookupError) as error:
+            return jsonify(error=str(error)), 400
+        return jsonify(status="deleted")
 
     @app.post("/api/admin/users")
     @roles_required("admin")
@@ -551,6 +1084,214 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return _error(error.description, error.code)
         return jsonify(user=auth_store.get_user(user_id))
 
+    @app.get("/orders/<int:order_id>/edit")
+    @roles_required("admin", "florist")
+    def edit_order_page(order_id: int):
+        order = order_store.get_order(order_id)
+        if order is None:
+            return _error("Заказ не найден.", 404)
+        return render_template(
+            "order_edit.html",
+            order=order,
+            couriers=order_store.list_couriers(),
+            zones=order_store.list_delivery_zones(),
+            error=None,
+        )
+
+    @app.post("/orders/<int:order_id>/edit")
+    @roles_required("admin", "florist")
+    def save_order_page(order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        previous = order_store.get_order(order_id)
+        if previous is None:
+            return _error("Заказ не найден.", 404)
+        try:
+            values = _update_order_values(request.form)
+            courier_changed = order_store.update_order(order_id, **values)
+        except (ValueError, LookupError) as error:
+            order = order_store.get_order(order_id)
+            if order is None:
+                return _error("Заказ не найден.", 404)
+            return render_template(
+                "order_edit.html",
+                order=order,
+                couriers=order_store.list_couriers(),
+                zones=order_store.list_delivery_zones(),
+                error=str(error),
+            ), 400
+        order = order_store.get_order(order_id)
+        if order is not None and courier_changed:
+            notify_courier_assignment(order)
+        return redirect(url_for("dashboard", date=values["order_date"].isoformat()))
+
+    @app.get("/orders/<int:order_id>/delete")
+    @roles_required("admin", "florist")
+    def confirm_delete_order_page(order_id: int):
+        order = order_store.get_order(order_id)
+        if order is None:
+            return _error("Заказ не найден.", 404)
+        return render_template("confirm_delete_order.html", order=order)
+
+    @app.post("/orders/<int:order_id>/delete")
+    @roles_required("admin", "florist")
+    def delete_order_page(order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            order_store.delete_order(order_id)
+        except LookupError:
+            return _error("Заказ не найден.", 404)
+        return redirect(url_for("dashboard", notice="order-deleted"))
+
+    @app.get("/zones")
+    @roles_required("admin")
+    def zones_page():
+        return render_template(
+            "zones.html",
+            zones=order_store.list_delivery_zones_with_couriers(),
+            couriers=order_store.list_couriers(),
+        )
+
+    @app.post("/zones/<int:zone_id>/couriers")
+    @roles_required("admin")
+    def assign_zone_couriers_page(zone_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            courier_ids = [
+                int(value)
+                for value in request.form.getlist("courier_ids")
+            ]
+            order_store.set_zone_couriers(zone_id, courier_ids)
+        except ValueError as error:
+            return render_template(
+                "zones.html",
+                zones=order_store.list_delivery_zones_with_couriers(),
+                couriers=order_store.list_couriers(),
+                error=str(error),
+            ), 400
+        return redirect(url_for("zones_page"))
+
+    @app.get("/zones/map")
+    @roles_required("admin")
+    def zones_map_page():
+        return render_template("zones_map_web.html")
+
+    def courier_history_response(
+        courier_id: int,
+        delivery_date: date,
+        error: str | None = None,
+        status: int = 200,
+    ):
+        courier = next(
+            (
+                item
+                for item in order_store.list_couriers(include_archived=True)
+                if int(item["id"]) == courier_id
+            ),
+            None,
+        )
+        if courier is None:
+            return _error("Курьер не найден.", 404)
+        orders = order_store.list_courier_delivery_history(
+            courier_id, delivery_date
+        )
+        for order in orders:
+            order["delivery_fee_display"] = _format_payment_amount(
+                order["delivery_fee_kopecks"]
+            )
+        return (
+            render_template(
+                "courier_history.html",
+                courier=courier,
+                delivery_date=delivery_date.isoformat(),
+                orders=orders,
+                error=error,
+            ),
+            status,
+        )
+
+    @app.get("/couriers/<int:courier_id>/history")
+    @roles_required("admin")
+    def courier_history_page(courier_id: int):
+        raw_date = request.args.get("date", date.today().isoformat())
+        try:
+            delivery_date = date.fromisoformat(raw_date)
+        except ValueError:
+            return _error("Некорректная дата.", 400)
+        return courier_history_response(courier_id, delivery_date)
+
+    @app.post("/couriers/<int:courier_id>/history/amounts")
+    @roles_required("admin")
+    def save_courier_amounts_page(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        raw_date = request.form.get("delivery_date", "")
+        try:
+            delivery_date = date.fromisoformat(raw_date)
+            orders = order_store.list_courier_delivery_history(
+                courier_id, delivery_date
+            )
+            amounts = {
+                int(order["id"]): _parse_payment_amount(
+                    request.form.get(f"amount_{order['id']}", "")
+                )
+                for order in orders
+            }
+            order_store.save_courier_delivery_amounts(
+                courier_id, delivery_date, amounts
+            )
+        except (ValueError, LookupError) as error:
+            try:
+                delivery_date = date.fromisoformat(raw_date)
+            except ValueError:
+                delivery_date = date.today()
+            return courier_history_response(
+                courier_id, delivery_date, str(error), 400
+            )
+        return redirect(
+            url_for(
+                "courier_history_page",
+                courier_id=courier_id,
+                date=delivery_date.isoformat(),
+            )
+        )
+
+    @app.post(
+        "/couriers/<int:courier_id>/history/<int:order_id>/payment"
+    )
+    @roles_required("admin")
+    def set_courier_payment_page(courier_id: int, order_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        raw_paid = request.form.get("is_paid")
+        if raw_paid not in {"true", "false"}:
+            return _error("Некорректный статус оплаты.", 400)
+        try:
+            order_store.set_courier_delivery_paid(
+                order_id, courier_id, raw_paid == "true"
+            )
+        except (ValueError, LookupError) as error:
+            return _error(str(error), 400)
+        raw_date = request.form.get("delivery_date", date.today().isoformat())
+        try:
+            delivery_date = date.fromisoformat(raw_date)
+        except ValueError:
+            return _error("Некорректная дата.", 400)
+        return redirect(
+            url_for(
+                "courier_history_page",
+                courier_id=courier_id,
+                date=delivery_date.isoformat(),
+            )
+        )
+
     @app.post("/orders")
     @roles_required("admin", "florist")
     def create_order_page():
@@ -572,6 +1313,9 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         csrf_error = require_csrf()
         if csrf_error is not None:
             return csrf_error
+        previous = order_store.get_order(order_id)
+        if previous is None:
+            return _error("Заказ не найден.", 404)
         courier_phone = request.form.get("courier_phone", "").strip()
         try:
             order_store.assign_courier(order_id, courier_phone or None)
@@ -581,6 +1325,11 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return dashboard_response(
                 date.today(), error=str(error), status=400
             )
+        updated = order_store.get_order(order_id)
+        if updated is not None and previous.get("courier_id") != updated.get(
+            "courier_id"
+        ):
+            notify_courier_assignment(updated)
         return redirect(url_for("dashboard", notice="assignment-updated"))
 
     @app.post("/orders/<int:order_id>/status")
@@ -593,7 +1342,7 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
         if courier_id is None:
             return _error("Для аккаунта не связан профиль курьера.", 403)
         try:
-            order_store.set_order_status_for_courier(
+            result = order_store.set_order_status_for_courier(
                 order_id,
                 int(courier_id),
                 request.form.get("status"),
@@ -604,10 +1353,13 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return dashboard_response(
                 date.today(), error=str(error), status=400
             )
+        if result["changed"]:
+            notify_staff_status(result["order"])
         return redirect(url_for("dashboard", notice="status-updated"))
 
     def admin_users_page(error: str | None = None, status: int = 200):
         couriers = order_store.list_couriers()
+        all_couriers = order_store.list_couriers(include_archived=True)
         couriers_by_id = {int(courier["id"]): courier for courier in couriers}
         users = [
             {
@@ -627,6 +1379,7 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
                 csrf_token=g.csrf_token,
                 users=users,
                 couriers=couriers,
+                all_couriers=all_couriers,
                 role_labels=ROLE_LABELS,
                 error=error,
             ),
@@ -637,6 +1390,58 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
     @roles_required("admin")
     def admin_users():
         return admin_users_page()
+
+    @app.post("/admin/couriers")
+    @roles_required("admin")
+    def admin_create_courier():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            order_store.add_courier(
+                request.form.get("name", "").strip(),
+                request.form.get("phone", "").strip(),
+            )
+        except ValueError as error:
+            return admin_users_page(str(error), 400)
+        return redirect(url_for("admin_users"))
+
+    @app.post("/admin/couriers/<int:courier_id>/active")
+    @roles_required("admin")
+    def admin_set_courier_active(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        raw_active = request.form.get("is_active")
+        if raw_active not in {"true", "false"}:
+            return admin_users_page("Некорректный статус курьера.", 400)
+        try:
+            if raw_active == "true":
+                order_store.restore_courier(courier_id)
+            else:
+                order_store.archive_courier(courier_id)
+                auth_store.deactivate_courier_accounts(courier_id)
+        except (ValueError, LookupError) as error:
+            return admin_users_page(str(error), 400)
+        return redirect(url_for("admin_users"))
+
+    @app.post("/admin/couriers/<int:courier_id>/delete")
+    @roles_required("admin")
+    def admin_delete_courier(courier_id: int):
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        if not any(
+            int(item["id"]) == courier_id
+            for item in order_store.list_couriers(include_archived=True)
+        ):
+            return admin_users_page("Курьер не найден.", 404)
+        auth_store.delete_courier_accounts(courier_id)
+        try:
+            order_store.delete_courier(courier_id)
+        except (ValueError, LookupError) as error:
+            return admin_users_page(str(error), 400)
+        return redirect(url_for("admin_users"))
 
     @app.post("/admin/users")
     @roles_required("admin")
@@ -709,18 +1514,42 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Создать первую администраторскую учётную запись.",
     )
     create_admin.add_argument(
-        "--database", type=Path, default=DATABASE_PATH
+        "--database", type=Path, default=WEB_DATABASE_PATH
     )
     run = commands.add_parser("run", help="Запустить локальный веб/API сервер.")
-    run.add_argument("--database", type=Path, default=DATABASE_PATH)
+    run.add_argument("--database", type=Path, default=WEB_DATABASE_PATH)
     run.add_argument("--host", default="127.0.0.1")
     run.add_argument("--port", type=int, default=5050)
+    migration = commands.add_parser(
+        "import-legacy",
+        help="Однократно перенести данные из настольной базы в Web/API.",
+    )
+    migration.add_argument("--source-database", type=Path, default=DATABASE_PATH)
+    migration.add_argument("--database", type=Path, default=WEB_DATABASE_PATH)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
+        if args.command == "import-legacy":
+            source_passphrase = _read_database_passphrase(
+                args.source_database
+            )
+            destination_passphrase = _read_database_passphrase(args.database)
+            result = import_legacy_database(
+                args.source_database,
+                args.database,
+                source_passphrase=source_passphrase,
+                destination_passphrase=destination_passphrase,
+            )
+            print(
+                "Перенесено: "
+                f"заказов — {result['orders']}, "
+                f"курьеров — {result['couriers']}, "
+                f"зон — {result['zones']}."
+            )
+            return 0
         if args.command == "run":
             if args.host not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError(
@@ -759,7 +1588,7 @@ def main(argv: list[str] | None = None) -> int:
             threaded=True,
             use_reloader=False,
         )
-    except (InvalidPassphraseError, OSError, sqlite3.Error, ValueError) as error:
+    except (DataProtectionError, OSError, sqlite3.Error, ValueError) as error:
         print(f"Ошибка запуска TRAVA Web/API: {error}", file=sys.stderr)
         return 1
     return 0

@@ -32,6 +32,42 @@
     </table>
 </section>
 <section>
+    <h2>Профили курьеров</h2>
+    <p class="muted">Сначала добавьте профиль выше. При создании веб-аккаунта с ролью «Курьер» выберите связанный профиль.</p>
+    <form class="grid" method="post" action="{{ url_for('admin_create_courier') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Имя курьера
+            <input name="name" required maxlength="200">
+        </label>
+        <label>Телефон
+            <input name="phone" required maxlength="64">
+        </label>
+        <div><button type="submit">Добавить курьера</button></div>
+    </form>
+    <table>
+        <thead><tr><th>Имя</th><th>Телефон</th><th>Статус</th><th>История</th><th></th></tr></thead>
+        <tbody>
+        {% for courier in all_couriers %}
+            <tr>
+                <td>{{ courier.name }}</td>
+                <td>{{ courier.phone }}</td>
+                <td>{{ "Активен" if courier.is_active else "В архиве" }}</td>
+                <td><a href="{{ url_for('courier_history_page', courier_id=courier.id) }}">Открыть</a></td>
+                <td>
+                    <form method="post" action="{{ url_for('admin_set_courier_active', courier_id=courier.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="is_active" value="{{ 'false' if courier.is_active else 'true' }}">
+                        <button class="secondary" type="submit">{{ "В архив" if courier.is_active else "Восстановить" }}</button>
+                    </form>
+                </td>
+            </tr>
+        {% else %}
+            <tr><td colspan="5">Профилей курьеров пока нет.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+<section>
     <h2>Создать профиль</h2>
     <form class="grid" method="post" action="{{ url_for('admin_create_user') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -58,6 +94,6 @@
         </label>
         <div><button type="submit">Создать профиль</button></div>
     </form>
-    {% if not couriers %}<p class="muted">Активные профили курьеров для связи появятся после добавления в локальной базе TRAVA.</p>{% endif %}
+    {% if not couriers %}<p class="muted">Добавьте профиль в разделе выше, чтобы создать аккаунт курьера.</p>{% endif %}
 </section>
 {% endblock %}

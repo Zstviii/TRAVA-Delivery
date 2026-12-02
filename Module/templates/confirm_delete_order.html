@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Удалить заказ · TRAVA{% endblock %}
+{% block content %}
+<section>
+    <h1>Удалить заказ {{ order.order_no }}?</h1>
+    <p>Заказ будет удалён без возможности восстановления.</p>
+    <p>{{ order.recipient }} · {{ order.street_address }} · {{ order.order_date }}</p>
+    <form class="inline" method="post" action="{{ url_for('delete_order_page', order_id=order.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit">Удалить заказ</button>
+    </form>
+    <a href="{{ url_for('dashboard', date=order.order_date) }}">Отмена</a>
+</section>
+{% endblock %}

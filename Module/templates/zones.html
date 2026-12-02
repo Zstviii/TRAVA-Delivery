@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Зоны доставки · TRAVA{% endblock %}
+{% block content %}
+<h1>Зоны доставки</h1>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<p><a href="{{ url_for('zones_map_page') }}">Открыть редактор карты зон</a></p>
+{% for zone in zones %}
+<section>
+    <h2>{{ zone.name }}</h2>
+    <p class="muted">ID зоны: {{ zone.id }}</p>
+    <form class="grid" method="post" action="{{ url_for('assign_zone_couriers_page', zone_id=zone.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Курьеры зоны
+            <select name="courier_ids" multiple size="6">
+                {% for courier in couriers %}
+                <option value="{{ courier.id }}" {% if courier.id in zone.couriers|map(attribute='id')|list %}selected{% endif %}>{{ courier.name }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <div><button type="submit">Сохранить курьеров зоны</button></div>
+    </form>
+</section>
+{% else %}
+<p class="muted">Зон пока нет. Создайте их на карте.</p>
+{% endfor %}
+{% endblock %}
