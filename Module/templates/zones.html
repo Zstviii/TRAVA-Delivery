@@ -1,13 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Зоны доставки · TRAVA{% endblock %}
 {% block content %}
-<h1>Зоны доставки</h1>
+<div class="page-heading"><div><p class="eyebrow">Маршрутизация</p><h1>Зоны доставки</h1><p class="page-subtitle">Распределяйте адреса между курьерами, чтобы назначения занимали меньше времени.</p></div><a class="button" href="{{ url_for('zones_map_page') }}">＋ Открыть карту</a></div>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
-<p><a href="{{ url_for('zones_map_page') }}">Открыть редактор карты зон</a></p>
 {% for zone in zones %}
-<section>
-    <h2>{{ zone.name }}</h2>
-    <p class="muted">ID зоны: {{ zone.id }}</p>
+<section class="zone-card">
+    <div><h2>{{ zone.name }}</h2><p class="muted">Зона #{{ zone.id }} · {{ zone.couriers|length }} курьер{{ 'ов' if zone.couriers|length != 1 else '' }}</p></div>
     <form class="grid" method="post" action="{{ url_for('assign_zone_couriers_page', zone_id=zone.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label>Курьеры зоны
@@ -17,7 +15,7 @@
                 {% endfor %}
             </select>
         </label>
-        <div><button type="submit">Сохранить курьеров зоны</button></div>
+        <div><button class="button" type="submit">Сохранить курьеров</button></div>
     </form>
 </section>
 {% else %}

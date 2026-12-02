@@ -4,82 +4,73 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token }}">
-    <meta name="theme-color" content="#173d31">
+    <meta name="theme-color" content="#183f32">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
     <title>{% block title %}TRAVA{% endblock %}</title>
-    <style>
-        :root { color-scheme: light; font-family: system-ui, sans-serif; color: #23332d; background: #f3f6f4; }
-        body { margin: 0; }
-        header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1rem max(1rem, calc((100% - 1100px) / 2)); background: #173d31; color: white; }
-        header a { color: white; }
-        main { max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
-        section, .card { margin: 1rem 0; padding: 1.25rem; border: 1px solid #d5dfd9; border-radius: .75rem; background: white; }
-        form.inline { display: inline-flex; align-items: center; gap: .5rem; }
-        form.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .75rem; }
-        label { display: grid; gap: .3rem; font-size: .9rem; }
-        input, select, textarea, button { box-sizing: border-box; padding: .65rem; border: 1px solid #aebdb4; border-radius: .4rem; font: inherit; }
-        textarea { min-height: 5rem; }
-        button { cursor: pointer; background: #17684d; color: white; border: 0; }
-        button.secondary { background: #596961; }
-        .danger { color: #9c2525; }
-        .muted { color: #64746b; }
-        .error { padding: .8rem; border-radius: .4rem; background: #fff0ef; color: #8d1f1f; }
-        .notice { padding: .8rem; border-radius: .4rem; background: #e8f6ec; color: #205a36; }
-        .notifications h2 { display: inline-block; margin-right: .5rem; }
-        .notifications ul { list-style: none; padding: 0; }
-        .notifications li { padding: .65rem 0; border-top: 1px solid #e0e7e2; }
-        .notifications li p { margin: .25rem 0; }
-        .notifications .unread { font-weight: 700; }
-        table { width: 100%; border-collapse: collapse; }
-        th, td { padding: .65rem; border-bottom: 1px solid #e0e7e2; text-align: left; vertical-align: top; }
-        .order-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
-        @media (max-width: 650px) { header { align-items: flex-start; flex-direction: column; } main { margin-top: 1rem; } }
-    </style>
 </head>
 <body>
-<header>
-    <strong><a href="{{ url_for('dashboard') if current_user else url_for('login') }}">TRAVA</a> · Web</strong>
+<header class="topbar">
+    <a class="brand" href="{{ url_for('dashboard') if current_user else url_for('login') }}" aria-label="TRAVA — на главную">
+        <span class="brand-mark" aria-hidden="true">т</span>
+        <span class="brand-copy"><strong>ТРАВА</strong><small>цветы · доставка</small></span>
+    </a>
     {% if current_user %}
-    <nav>
-        <span>{{ current_user.username }} · {{ role_labels.get(current_user.role, current_user.role) if role_labels is defined else current_user.role }}</span>
+    <nav class="main-nav" aria-label="Основная навигация">
+        <a class="nav-link {% if request.endpoint == 'dashboard' %}active{% endif %}" href="{{ url_for('dashboard') }}">Заказы</a>
         {% if current_user.role == "admin" %}
-        <a href="{{ url_for('admin_users') }}">Сотрудники</a>
-        <a href="{{ url_for('zones_page') }}">Зоны</a>
+        <a class="nav-link {% if request.endpoint in ['admin_users', 'courier_history_page'] %}active{% endif %}" href="{{ url_for('admin_users') }}">Команда</a>
+        <a class="nav-link {% if request.endpoint in ['zones_page', 'zones_map_page'] %}active{% endif %}" href="{{ url_for('zones_page') }}">Зоны</a>
         {% endif %}
-        <form class="inline" method="post" action="{{ url_for('logout') }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button class="secondary" type="submit">Выйти</button>
-        </form>
     </nav>
+    <div class="account-menu">
+        <span class="account-avatar" aria-hidden="true">{{ current_user.username[:1]|upper }}</span>
+        <span class="account-copy"><strong>{{ current_user.username }}</strong><small>{{ role_labels.get(current_user.role, current_user.role) if role_labels is defined else current_user.role }}</small></span>
+        <form method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="button button-quiet button-small" type="submit">Выйти</button>
+        </form>
+    </div>
     {% endif %}
 </header>
-<main>
+<main class="page-shell {% if not current_user %}page-shell-auth{% endif %}">
     {% if current_user %}
-    <section class="notifications" aria-label="Уведомления">
-        <h2>Уведомления</h2>
-        <span id="notification-count" aria-live="polite">{{ unread_notification_count }}</span>
-        <button id="enable-browser-notifications" class="secondary" type="button">Включить уведомления</button>
-        <button id="disable-push-notifications" class="secondary" type="button" hidden>Отключить на этом устройстве</button>
-        <p id="notification-status" class="muted" aria-live="polite"></p>
-        <ul id="notification-list">
-            {% for notification in notification_items %}
-            <li data-notification-id="{{ notification.id }}" data-read="{{ 'true' if notification.read_at else 'false' }}">
-                <strong class="{{ 'unread' if not notification.read_at else '' }}">{{ notification.title }}</strong>
-                <p>{{ notification.body }}</p>
-                <small class="muted">{{ notification.created_at }}</small>
-                {% if not notification.read_at %}
-                <form class="inline" method="post" action="{{ url_for('mark_notification_read_page', notification_id=notification.id) }}">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <button class="secondary" type="submit">Прочитано</button>
-                </form>
-                {% endif %}
-            </li>
-            {% else %}
-            <li class="muted">Новых уведомлений нет.</li>
-            {% endfor %}
-        </ul>
-    </section>
+    <details class="notifications-panel" {% if unread_notification_count %}data-unread="true"{% endif %}>
+        <summary>
+            <span class="notification-icon" aria-hidden="true">✳</span>
+            <span>Уведомления</span>
+            <span class="notification-count" id="notification-count" aria-live="polite">{{ unread_notification_count }}</span>
+            <span class="notification-summary">{{ 'Есть новые' if unread_notification_count else 'Всё просмотрено' }}</span>
+            <span class="notification-chevron" aria-hidden="true">⌄</span>
+        </summary>
+        <div class="notification-content">
+            <div class="notification-toolbar">
+                <p class="muted">Назначения и обновления по заказам</p>
+                <div class="notification-actions">
+                    <button id="enable-browser-notifications" class="button button-secondary button-small" type="button">Включить push</button>
+                    <button id="disable-push-notifications" class="button button-quiet button-small" type="button" hidden>Отключить на устройстве</button>
+                </div>
+            </div>
+            <p id="notification-status" class="muted notification-status" aria-live="polite"></p>
+            <ul id="notification-list" class="notification-list">
+                {% for notification in notification_items %}
+                <li data-notification-id="{{ notification.id }}" data-read="{{ 'true' if notification.read_at else 'false' }}">
+                    <span class="notification-dot" aria-hidden="true"></span>
+                    <div class="notification-copy"><strong class="{{ 'unread' if not notification.read_at else '' }}">{{ notification.title }}</strong><p>{{ notification.body }}</p><small>{{ notification.created_at }}</small></div>
+                    {% if not notification.read_at %}
+                    <form method="post" action="{{ url_for('mark_notification_read_page', notification_id=notification.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <button class="button button-quiet button-small" type="submit">Прочитано</button>
+                    </form>
+                    {% endif %}
+                </li>
+                {% else %}
+                <li class="notification-empty">Новых уведомлений пока нет.</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </details>
     {% endif %}
     {% block content %}{% endblock %}
 </main>

@@ -1,14 +1,11 @@
 {% extends "base.html" %}
-{% block title %}Удалить заказ · TRAVA{% endblock %}
+{% block title %}Удалить {{ order.order_no }} · ТРАВА{% endblock %}
 {% block content %}
-<section>
-    <h1>Удалить заказ {{ order.order_no }}?</h1>
-    <p>Заказ будет удалён без возможности восстановления.</p>
+<section class="confirmation-card">
+    <span class="warning-mark" aria-hidden="true">!</span>
+    <h1 style="margin-top:18px;">Удалить заказ?</h1>
+    <p class="page-subtitle">Заказ <strong>{{ order.order_no }}</strong> будет удалён без возможности восстановления.</p>
     <p>{{ order.recipient }} · {{ order.street_address }} · {{ order.order_date }}</p>
-    <form class="inline" method="post" action="{{ url_for('delete_order_page', order_id=order.id) }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit">Удалить заказ</button>
-    </form>
-    <a href="{{ url_for('dashboard', date=order.order_date) }}">Отмена</a>
+    <div class="form-actions"><form method="post" action="{{ url_for('delete_order_page', order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="button button-danger" type="submit">Удалить заказ</button></form><a href="{{ url_for('dashboard', date=order.order_date) }}">Отмена</a></div>
 </section>
 {% endblock %}

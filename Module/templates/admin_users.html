@@ -1,11 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Сотрудники · TRAVA{% endblock %}
 {% block content %}
-<h1>Учётные записи сотрудников</h1>
-<p class="muted">У каждого сотрудника свой логин. Регистрация новых пользователей доступна только администратору.</p>
+<div class="page-heading"><div><p class="eyebrow">Настройки доступа</p><h1>Команда</h1><p class="page-subtitle">Профили сотрудников, роли и доступ к рабочему кабинету.</p></div></div>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 <section>
-    <h2>Сотрудники</h2>
+    <div class="section-heading"><h2>Учётные записи</h2><p class="muted">Регистрация доступна только администратору.</p></div>
+    <div class="table-wrap">
     <table>
         <thead><tr><th>Логин</th><th>Роль</th><th>Связанный курьер</th><th>Статус</th><th></th></tr></thead>
         <tbody>
@@ -30,9 +30,10 @@
         {% endfor %}
         </tbody>
     </table>
+    </div>
 </section>
 <section>
-    <h2>Профили курьеров</h2>
+    <div class="section-heading"><h2>Профили курьеров</h2></div>
     <p class="muted">Сначала добавьте профиль выше. При создании веб-аккаунта с ролью «Курьер» выберите связанный профиль.</p>
     <form class="grid" method="post" action="{{ url_for('admin_create_courier') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -44,7 +45,7 @@
         </label>
         <div><button type="submit">Добавить курьера</button></div>
     </form>
-    <table>
+    <div class="table-wrap"><table>
         <thead><tr><th>Имя</th><th>Телефон</th><th>Статус</th><th>История</th><th></th></tr></thead>
         <tbody>
         {% for courier in all_couriers %}
@@ -65,10 +66,10 @@
             <tr><td colspan="5">Профилей курьеров пока нет.</td></tr>
         {% endfor %}
         </tbody>
-    </table>
+    </table></div>
 </section>
 <section>
-    <h2>Создать профиль</h2>
+    <div class="section-heading"><h2>Новый сотрудник</h2></div>
     <form class="grid" method="post" action="{{ url_for('admin_create_user') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <label>Логин

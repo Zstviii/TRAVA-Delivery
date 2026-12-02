@@ -1,129 +1,82 @@
 {% extends "base.html" %}
-{% block title %}Заказы · TRAVA{% endblock %}
+{% block title %}Заказы · ТРАВА{% endblock %}
 {% block content %}
-<h1>Заказы</h1>
+<div class="page-heading">
+    <div><p class="eyebrow">Рабочий день</p><h1>Заказы</h1><p class="page-subtitle">План доставки на {{ selected_date }}</p></div>
+    {% if not is_courier %}<a class="button" href="#new-order">＋ Новый заказ</a>{% endif %}
+</div>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
-{% if notice == "order-created" %}<p class="notice">Заказ создан.</p>{% endif %}
+{% if notice == "order-created" %}<p class="notice">Заказ создан и добавлен в план доставки.</p>{% endif %}
 {% if notice == "assignment-updated" %}<p class="notice">Назначение курьера обновлено.</p>{% endif %}
 {% if notice == "status-updated" %}<p class="notice">Статус заказа обновлён.</p>{% endif %}
 {% if notice == "order-deleted" %}<p class="notice">Заказ удалён.</p>{% endif %}
-{% if current_user.role == "admin" %}
-<section><a href="{{ url_for('zones_page') }}">Зоны доставки</a> · <a href="{{ url_for('zones_map_page') }}">Карта зон</a></section>
-{% endif %}
-<section>
-    <form class="inline" method="get" action="{{ url_for('dashboard') }}">
-        <label>Дата доставки
-            <input type="date" name="date" value="{{ selected_date }}">
-        </label>
-        <button type="submit">Показать</button>
+
+<div class="metrics" aria-label="Сводка заказов">
+    <div class="metric"><span class="metric-icon" aria-hidden="true">▤</span><span class="metric-copy"><strong>{{ order_counts.total }}</strong><small>всего заказов</small></span></div>
+    <div class="metric"><span class="metric-icon" aria-hidden="true">✓</span><span class="metric-copy"><strong>{{ order_counts.delivered }}</strong><small>доставлено</small></span></div>
+    <div class="metric"><span class="metric-icon" aria-hidden="true">◷</span><span class="metric-copy"><strong>{{ order_counts.total - order_counts.delivered }}</strong><small>ещё в работе</small></span></div>
+</div>
+
+<section class="dashboard-tools">
+    <form class="date-filter" method="get" action="{{ url_for('dashboard') }}">
+        <label>Дата доставки<input type="date" name="date" value="{{ selected_date }}"></label>
+        <button class="button button-secondary" type="submit">Показать</button>
     </form>
-    <label>Поиск в заказах выбранной даты
-        <input id="order-search" type="search" autocomplete="off" placeholder="Номер, получатель, телефон или адрес">
-    </label>
+    <label class="search-wrap"><span class="search-icon" aria-hidden="true">⌕</span><span class="sr-only">Поиск в заказах</span><input id="order-search" type="search" autocomplete="off" placeholder="Поиск по номеру, имени или адресу"></label>
 </section>
+
 {% if not is_courier %}
-<section>
-    <h2>Новый заказ</h2>
+<section id="new-order" class="new-order-panel">
+    <div class="section-heading"><div><h2>Новый заказ</h2><p class="muted">Заполните данные получателя и выберите время доставки.</p></div></div>
     <form id="create-order-form" class="grid" method="post" action="{{ url_for('create_order_page') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="latitude">
-        <input type="hidden" name="longitude">
-        <input type="hidden" name="zone_source">
-        <input type="hidden" name="zone_detection_status" value="unavailable">
-        <label>Получатель
-            <input name="recipient" required maxlength="200">
-        </label>
-        <label>Телефон
-            <input name="phone" required maxlength="64">
-        </label>
-        <label>Адрес
-            <input id="street-address" name="street_address" required maxlength="500">
-        </label>
-        <div>
-            <button id="resolve-address" class="secondary" type="button">Проверить адрес и определить зону</button>
-            <span id="address-resolution-status" class="muted" aria-live="polite"></span>
-        </div>
-        <label>Дата доставки
-            <input type="date" name="order_date" value="{{ selected_date }}" required>
-        </label>
-        <label>Время с
-            <input type="time" name="delivery_time">
-        </label>
-        <label>Время до
-            <input type="time" name="delivery_time_end">
-        </label>
-        <label>Этаж
-            <input name="floor" maxlength="32">
-        </label>
-        <label>Квартира
-            <input name="apartment" maxlength="32">
-        </label>
-        <label>Домофон
-            <input name="intercom" maxlength="64">
-        </label>
-        <label>Зона доставки
-            <select id="order-zone-id" name="zone_id">
-                <option value="">Не указана</option>
-                {% for zone in zones %}
-                <option value="{{ zone.id }}">{{ zone.name }}</option>
-                {% endfor %}
-            </select>
-        </label>
-        <label style="grid-column: 1 / -1;">Комментарий
-            <textarea name="comment" maxlength="2000"></textarea>
-        </label>
-        <div><button type="submit">Создать заказ</button></div>
+        <input type="hidden" name="latitude"><input type="hidden" name="longitude"><input type="hidden" name="zone_source"><input type="hidden" name="zone_detection_status" value="unavailable">
+        <label>Получатель<input name="recipient" required maxlength="200" placeholder="Имя получателя"></label>
+        <label>Телефон<input name="phone" required maxlength="64" placeholder="+7 900 000-00-00" inputmode="tel"></label>
+        <label>Адрес доставки<input id="street-address" name="street_address" required maxlength="500" placeholder="Улица, дом, квартира"></label>
+        <div><label>&nbsp;</label><button id="resolve-address" class="button button-secondary" type="button">⌖ Определить зону</button><span id="address-resolution-status" class="muted" aria-live="polite"></span></div>
+        <label>Дата доставки<input type="date" name="order_date" value="{{ selected_date }}" required></label>
+        <label>Время с<input type="time" name="delivery_time"></label>
+        <label>Время до<input type="time" name="delivery_time_end"></label>
+        <label>Этаж<input name="floor" maxlength="32" placeholder="необязательно"></label>
+        <label>Квартира<input name="apartment" maxlength="32"></label>
+        <label>Домофон<input name="intercom" maxlength="64"></label>
+        <label>Зона доставки<select id="order-zone-id" name="zone_id"><option value="">Не указана</option>{% for zone in zones %}<option value="{{ zone.id }}">{{ zone.name }}</option>{% endfor %}</select></label>
+        <label style="grid-column: 1 / -1;">Комментарий для курьера<textarea name="comment" maxlength="2000" placeholder="Например: позвонить за 10 минут до приезда"></textarea></label>
+        <div class="form-actions" style="grid-column: 1 / -1;"><button class="button" type="submit">Создать заказ</button><span class="muted">Заказ появится в списке сразу после сохранения.</span></div>
     </form>
 </section>
 {% endif %}
+
 <section>
-    <h2>Заказы · {{ selected_date }}</h2>
-    <p>Всего: {{ order_counts.total }} · Доставлено: {{ order_counts.delivered }}</p>
+    <div class="section-heading"><div><h2>План доставки</h2><p class="muted">{{ orders|length }} заказ{{ 'ов' if orders|length not in [1] else '' }} на выбранную дату</p></div>{% if current_user.role == "admin" %}<a class="button button-secondary button-small" href="{{ url_for('zones_page') }}">Настроить зоны</a>{% endif %}</div>
     <div class="order-grid">
     {% for order in orders %}
-        <article class="card" data-order-search="{{ order.order_no }} {{ order.recipient }} {{ order.phone }} {{ order.street_address }} {{ order.courier_name }} {{ order.comment }}">
-            <h3>{{ order.order_no }} · {{ order.recipient }}</h3>
-            <p><strong>{{ order.status }}</strong></p>
-            <p>{{ order.phone }}<br>{{ order.street_address }}</p>
-            {% if order.floor or order.apartment or order.intercom %}
-            <p class="muted">Этаж: {{ order.floor or "—" }} · Кв.: {{ order.apartment or "—" }} · Домофон: {{ order.intercom or "—" }}</p>
-            {% endif %}
-            <p>Доставка: {{ order.delivery_time or "без времени" }}{% if order.delivery_time_end %}–{{ order.delivery_time_end }}{% endif %}</p>
-            {% if order.comment %}<p>{{ order.comment }}</p>{% endif %}
-            <p>Курьер: {{ order.courier_name or "не назначен" }}</p>
-            {% if order.navigation_links %}
-            <p>{% for label, url in order.navigation_links.items() %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
-            {% endif %}
-            {% if is_courier and order.status == "Взят курьером" %}
-            <form method="post" action="{{ url_for('update_courier_order_page', order_id=order.id) }}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="status" value="Доставляется">
-                <button type="submit">Начать доставку</button>
-            </form>
-            {% elif is_courier and order.status == "Доставляется" %}
-            <form method="post" action="{{ url_for('update_courier_order_page', order_id=order.id) }}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <input type="hidden" name="status" value="Доставлен">
-                <button type="submit">Отметить доставленным</button>
-            </form>
-            {% elif not is_courier %}
-            <p><a href="{{ url_for('edit_order_page', order_id=order.id) }}">Редактировать</a> · <a href="{{ url_for('confirm_delete_order_page', order_id=order.id) }}">Удалить</a></p>
-            <form class="inline" method="post" action="{{ url_for('assign_order_page', order_id=order.id) }}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <label>Назначить курьера
-                    <select name="courier_phone">
-                        <option value="">Не назначен</option>
-                        {% for courier in couriers %}
-                        <option value="{{ courier.phone }}" {% if order.courier_phone == courier.phone %}selected{% endif %}>{{ courier.name }}</option>
-                        {% endfor %}
-                    </select>
-                </label>
-                <button type="submit">Сохранить</button>
-            </form>
-            {% endif %}
+        {% set status_class = 'status-done' if order.status in ['Доставлен', 'Доставлено'] else ('status-moving' if order.status == 'Доставляется' else ('status-active' if order.status == 'Взят курьером' else '')) %}
+        <article class="order-card" data-order-search="{{ order.order_no }} {{ order.recipient }} {{ order.phone }} {{ order.street_address }} {{ order.courier_name }} {{ order.comment }}">
+            <div class="order-topline"><span class="order-number">{{ order.order_no }}</span><span class="status-pill {{ status_class }}">{{ order.status }}</span></div>
+            <div class="order-title">{{ order.recipient }}</div>
+            <div class="order-details">
+                <div class="detail-line"><span class="detail-icon" aria-hidden="true">⌂</span><span>{{ order.street_address }}{% if order.apartment %}, кв. {{ order.apartment }}{% endif %}</span></div>
+                <div class="detail-line"><span class="detail-icon" aria-hidden="true">◉</span><strong>{{ order.phone }}</strong></div>
+                <div class="detail-line"><span class="detail-icon" aria-hidden="true">◷</span><span>{% if order.delivery_time %}{{ order.delivery_time }}{% if order.delivery_time_end %}–{{ order.delivery_time_end }}{% endif %}{% else %}Время не указано{% endif %}</span></div>
+            </div>
+            <div class="order-footer">
+                <div class="order-meta"><span>Курьер: <strong>{{ order.courier_name or 'не назначен' }}</strong></span>{% if order.zone_name %}<span>Зона: {{ order.zone_name }}</span>{% endif %}</div>
+                {% if order.floor or order.intercom %}<div class="order-meta"><span>Этаж: {{ order.floor or '—' }}</span><span>Домофон: {{ order.intercom or '—' }}</span></div>{% endif %}
+                {% if order.comment %}<p class="order-comment">{{ order.comment }}</p>{% endif %}
+                {% if order.navigation_links %}<div class="order-links">{% for label, url in order.navigation_links.items() %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }} ↗</a>{% endfor %}</div>{% endif %}
+                {% if is_courier and order.status == "Взят курьером" %}
+                <form method="post" action="{{ url_for('update_courier_order_page', order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="status" value="Доставляется"><button class="button" type="submit">Начать доставку</button></form>
+                {% elif is_courier and order.status == "Доставляется" %}
+                <form method="post" action="{{ url_for('update_courier_order_page', order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="status" value="Доставлен"><button class="button" type="submit">Отметить доставленным</button></form>
+                {% elif not is_courier %}
+                <div class="order-actions"><div class="order-links"><a href="{{ url_for('edit_order_page', order_id=order.id) }}">Редактировать</a><a class="danger" href="{{ url_for('confirm_delete_order_page', order_id=order.id) }}">Удалить</a></div><form class="assign-form" method="post" action="{{ url_for('assign_order_page', order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label>Назначить курьера<select name="courier_phone"><option value="">Не назначен</option>{% for courier in couriers %}<option value="{{ courier.phone }}" {% if order.courier_phone == courier.phone %}selected{% endif %}>{{ courier.name }}</option>{% endfor %}</select></label><button class="button button-secondary button-small" type="submit">Сохранить</button></form></div>
+                {% endif %}
+            </div>
         </article>
     {% else %}
-        <p class="muted">На выбранную дату активных заказов нет.</p>
+        <div class="empty-state"><div><div class="empty-icon" aria-hidden="true">✿</div><strong>На эту дату заказов нет</strong><p>Создайте первый заказ или выберите другую дату.</p></div></div>
     {% endfor %}
     </div>
 </section>

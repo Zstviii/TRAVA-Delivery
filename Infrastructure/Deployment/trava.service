@@ -1,0 +1,27 @@
+[Unit]
+Description=TRAVA Flask website
+After=network.target
+
+[Service]
+Type=exec
+User=trava
+Group=trava
+WorkingDirectory=/opt/trava/current
+EnvironmentFile=/etc/trava/trava.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/trava/current/.venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5050 --timeout 60 --access-logfile /dev/null --error-logfile - Module.wsgi:app
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/trava /tmp
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

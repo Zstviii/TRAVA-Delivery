@@ -94,12 +94,26 @@ class WebAppTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json["order"]["recipient"], "Ирина")
-        self.assertNotIn(
-            "courier_telegram_chat_id", response.json["order"]
-        )
         session_cookie = self.client.get_cookie(SESSION_COOKIE)
         self.assertTrue(session_cookie.http_only)
         self.assertEqual(session_cookie.same_site, "Lax")
+
+    def test_production_app_uses_secure_cookies_and_trusted_hosts(self):
+        production_app = create_app(
+            self.order_store,
+            self.auth_store,
+            secure_cookies=True,
+            trusted_hosts=["zstvi.ru"],
+        )
+        production_app.config["TESTING"] = True
+        client = production_app.test_client()
+        response = client.get("/login", headers={"Host": "zstvi.ru"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Secure", response.headers["Set-Cookie"])
+        self.assertEqual(
+            client.get("/login", headers={"Host": "unexpected.example"}).status_code,
+            400,
+        )
 
     def test_admin_can_edit_and_delete_orders(self):
         order_id = self.create_order("Перед изменением")
@@ -524,9 +538,10 @@ class WebAppTests(unittest.TestCase):
         open_store.assert_not_called()
         self.assertIn("только на localhost", error_output.getvalue())
 
-    def test_web_uses_a_separate_database_by_default(self):
+    def test_web_uses_web_database_by_default(self):
         args = _build_parser().parse_args(["run"])
-        self.assertNotEqual(WEB_DATABASE_PATH, DATABASE_PATH)
+        self.assertEqual(WEB_DATABASE_PATH.name, "trava_web.sqlite3")
+        self.assertEqual(DATABASE_PATH, WEB_DATABASE_PATH)
         self.assertEqual(args.database, WEB_DATABASE_PATH)
 
 

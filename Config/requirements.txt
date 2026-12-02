@@ -1,5 +1,5 @@
-customtkinter==6.0.0
 Flask>=3.1,<4
+gunicorn>=23,<24
 dadata==25.10.0
 httpx>=0.27,<1
 python-dotenv==1.2.4

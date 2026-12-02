@@ -20,16 +20,16 @@ from flask import (
     make_response,
     redirect,
     render_template,
+    Response,
     request,
     url_for,
 )
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, SecurityError
 
 from Module.address_lookup import resolve_delivery_address
 from Module.data_protection import DataProtectionError
 from Module.navigation_links import build_navigation_links
 from Module.order_storage import DATABASE_PATH, OrderStore
-from Module.web_migration import import_legacy_database
 from Module.web_auth import WebAuthStore
 from Module.web_push import load_vapid_config, send_web_push
 
@@ -37,7 +37,7 @@ from Module.web_push import load_vapid_config, send_web_push
 SESSION_COOKIE = "trava_session"
 CSRF_COOKIE = "trava_csrf"
 LOGIN_CSRF_COOKIE = "trava_login_csrf"
-WEB_DATABASE_PATH = DATABASE_PATH.with_name("trava_web.sqlite3")
+WEB_DATABASE_PATH = DATABASE_PATH
 ORDER_FIELDS = (
     "id",
     "order_no",
@@ -243,9 +243,17 @@ def _format_payment_amount(amount_kopecks: int | None) -> str:
     return f"{rubles:,}".replace(",", " ") + f",{kopecks:02d}"
 
 
-def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
+def create_app(
+    order_store: OrderStore,
+    auth_store: WebAuthStore,
+    *,
+    secure_cookies: bool = False,
+    trusted_hosts: list[str] | None = None,
+) -> Flask:
     app = Flask(__name__, template_folder="templates")
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+    app.config["COOKIE_SECURE"] = secure_cookies
+    app.config["TRUSTED_HOSTS"] = trusted_hosts
     auth_store.set_data_cipher(order_store.data_cipher)
     app.config["WEB_PUSH_CONFIG"] = load_vapid_config()
 
@@ -313,6 +321,8 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
     @app.errorhandler(415)
     def handle_http_error(error):
         status = error.code
+        if isinstance(error, SecurityError):
+            return Response("Bad Request", status=status, mimetype="text/plain")
         description = getattr(error, "description", "Запрос не выполнен.")
         return _error(description, status, code=f"http_{status}")
 
@@ -441,7 +451,7 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             session_token,
             max_age=8 * 60 * 60,
             httponly=True,
-            secure=False,
+            secure=app.config["COOKIE_SECURE"],
             samesite="Lax",
             path="/",
         )
@@ -450,11 +460,16 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             csrf_token,
             max_age=8 * 60 * 60,
             httponly=False,
-            secure=False,
+            secure=app.config["COOKIE_SECURE"],
             samesite="Lax",
             path="/",
         )
-        response.delete_cookie(LOGIN_CSRF_COOKIE, path="/", samesite="Lax")
+        response.delete_cookie(
+            LOGIN_CSRF_COOKIE,
+            path="/",
+            samesite="Lax",
+            secure=app.config["COOKIE_SECURE"],
+        )
         return response
 
     def login_page(error: str | None = None, status: int = 200):
@@ -472,7 +487,7 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             login_token,
             max_age=10 * 60,
             httponly=False,
-            secure=False,
+            secure=app.config["COOKIE_SECURE"],
             samesite="Lax",
             path="/",
         )
@@ -555,7 +570,7 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             login_token,
             max_age=10 * 60,
             httponly=False,
-            secure=False,
+            secure=app.config["COOKIE_SECURE"],
             samesite="Lax",
             path="/",
         )
@@ -597,9 +612,9 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return csrf_error
         auth_store.logout(request.cookies.get(SESSION_COOKIE))
         response = redirect(url_for("login"))
-        response.delete_cookie(SESSION_COOKIE, path="/", samesite="Lax")
-        response.delete_cookie(CSRF_COOKIE, path="/", samesite="Lax")
-        response.delete_cookie(LOGIN_CSRF_COOKIE, path="/", samesite="Lax")
+        response.delete_cookie(SESSION_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
+        response.delete_cookie(CSRF_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
+        response.delete_cookie(LOGIN_CSRF_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
         return response
 
     @app.post("/api/logout")
@@ -610,9 +625,9 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
             return csrf_error
         auth_store.logout(request.cookies.get(SESSION_COOKIE))
         response = jsonify(status="ok")
-        response.delete_cookie(SESSION_COOKIE, path="/", samesite="Lax")
-        response.delete_cookie(CSRF_COOKIE, path="/", samesite="Lax")
-        response.delete_cookie(LOGIN_CSRF_COOKIE, path="/", samesite="Lax")
+        response.delete_cookie(SESSION_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
+        response.delete_cookie(CSRF_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
+        response.delete_cookie(LOGIN_CSRF_COOKIE, path="/", samesite="Lax", secure=app.config["COOKIE_SECURE"])
         return response
 
     @app.get("/api/me")
@@ -1602,7 +1617,7 @@ def _open_order_store(database_path: Path) -> OrderStore:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Локальный веб-интерфейс и API TRAVA."
+        description="Веб-интерфейс и API TRAVA."
     )
     commands = parser.add_subparsers(dest="command", required=True)
     create_admin = commands.add_parser(
@@ -1612,45 +1627,21 @@ def _build_parser() -> argparse.ArgumentParser:
     create_admin.add_argument(
         "--database", type=Path, default=WEB_DATABASE_PATH
     )
-    run = commands.add_parser("run", help="Запустить локальный веб/API сервер.")
+    run = commands.add_parser("run", help="Запустить встроенный сервер для локальной разработки.")
     run.add_argument("--database", type=Path, default=WEB_DATABASE_PATH)
     run.add_argument("--host", default="127.0.0.1")
     run.add_argument("--port", type=int, default=5050)
-    migration = commands.add_parser(
-        "import-legacy",
-        help="Однократно перенести данные из настольной базы в Web/API.",
-    )
-    migration.add_argument("--source-database", type=Path, default=DATABASE_PATH)
-    migration.add_argument("--database", type=Path, default=WEB_DATABASE_PATH)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        if args.command == "import-legacy":
-            source_passphrase = _read_database_passphrase(
-                args.source_database
-            )
-            destination_passphrase = _read_database_passphrase(args.database)
-            result = import_legacy_database(
-                args.source_database,
-                args.database,
-                source_passphrase=source_passphrase,
-                destination_passphrase=destination_passphrase,
-            )
-            print(
-                "Перенесено: "
-                f"заказов — {result['orders']}, "
-                f"курьеров — {result['couriers']}, "
-                f"зон — {result['zones']}."
-            )
-            return 0
         if args.command == "run":
             if args.host not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError(
-                    "Безопасный запуск пока разрешён только на localhost. "
-                    "Не публикуйте веб-сервис без отдельной настройки HTTPS."
+                    "Встроенный сервер разрешён только на localhost; "
+                    "для production используйте Gunicorn за HTTPS reverse proxy."
                 )
             if not 1 <= args.port <= 65535:
                 raise ValueError("Порт должен быть в диапазоне 1–65535.")
@@ -1675,7 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
         displayed_host = f"[{args.host}]" if ":" in args.host else args.host
         print(
             f"TRAVA Web/API: http://{displayed_host}:{args.port}/ "
-            "(только этот Mac)"
+            "(локальная разработка; не production)"
         )
         app.run(
             host=args.host,
