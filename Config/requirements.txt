@@ -6,3 +6,4 @@ python-dotenv==1.2.4
 requests==2.34.2
 argon2-cffi>=23.1
 cryptography>=42
+pywebpush>=2,<3

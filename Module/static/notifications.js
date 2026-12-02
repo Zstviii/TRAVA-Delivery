@@ -3,6 +3,10 @@ const notificationCount = document.getElementById("notification-count");
 const enableBrowserNotifications = document.getElementById(
   "enable-browser-notifications"
 );
+const disablePushNotifications = document.getElementById(
+  "disable-push-notifications"
+);
+const notificationStatus = document.getElementById("notification-status");
 const csrfToken =
   document.querySelector('meta[name="csrf-token"]')?.content ?? "";
 
@@ -66,7 +70,10 @@ if (notificationList && notificationCount) {
         "Notification" in window &&
         Notification.permission === "granted"
       ) {
-        new Notification(notification.title, { body: notification.body });
+        new Notification(notification.title, {
+          body: notification.body,
+          tag: `trava-notification-${notification.id}`,
+        });
       }
       latestNotificationId = Math.max(
         latestNotificationId,
@@ -89,19 +96,137 @@ if (notificationList && notificationCount) {
     );
   }
 
+  function setNotificationStatus(message) {
+    if (notificationStatus) notificationStatus.textContent = message;
+  }
+
+  function base64UrlToBytes(value) {
+    const padded = value + "=".repeat((4 - (value.length % 4)) % 4);
+    const decoded = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+    return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
+  }
+
+  async function getPushConfig() {
+    const response = await fetch("/api/push/config", {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) {
+      throw new Error("Не удалось проверить настройки push-уведомлений.");
+    }
+    return response.json();
+  }
+
+  async function updatePushControls() {
+    if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+      enableBrowserNotifications.textContent =
+        "Push не поддерживается браузером";
+      setNotificationStatus(
+        "Внутренние уведомления доступны, пока сайт открыт."
+      );
+      return;
+    }
+    try {
+      const registration = await navigator.serviceWorker.getRegistration("/");
+      const subscription = await registration?.pushManager.getSubscription();
+      if (subscription) {
+        disablePushNotifications.hidden = false;
+        enableBrowserNotifications.textContent =
+          "Обновить подписку на этом устройстве";
+        setNotificationStatus("Фоновые уведомления включены на этом устройстве.");
+      }
+    } catch (error) {
+      setNotificationStatus(error.message);
+    }
+  }
+
   enableBrowserNotifications?.addEventListener("click", async () => {
     if (!("Notification" in window)) {
       enableBrowserNotifications.textContent =
         "Уведомления не поддерживаются браузером";
       return;
     }
-    const permission = await Notification.requestPermission();
-    enableBrowserNotifications.textContent =
-      permission === "granted"
-        ? "Уведомления браузера разрешены"
-        : "Разрешение не предоставлено";
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== "granted") {
+        setNotificationStatus("Разрешение на уведомления не предоставлено.");
+        return;
+      }
+      const config = await getPushConfig();
+      if (!config.enabled) {
+        enableBrowserNotifications.textContent =
+          "Уведомления браузера разрешены";
+        setNotificationStatus(
+          "Оповещения работают только пока страница открыта. " +
+            "Фоновый push ещё не настроен администратором."
+        );
+        return;
+      }
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        setNotificationStatus(
+          "Для фоновых уведомлений откройте установленное web-приложение " +
+            "в поддерживаемом браузере."
+        );
+        return;
+      }
+
+      const registration = await navigator.serviceWorker.register(
+        "/service-worker.js"
+      );
+      let subscription = await registration.pushManager.getSubscription();
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: base64UrlToBytes(config.public_key),
+        });
+      }
+      const response = await fetch("/api/push/subscriptions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken,
+        },
+        body: JSON.stringify({ subscription: subscription.toJSON() }),
+      });
+      if (!response.ok) {
+        const result = await response.json();
+        throw new Error(result.error || "Не удалось сохранить подписку.");
+      }
+      disablePushNotifications.hidden = false;
+      enableBrowserNotifications.textContent =
+        "Обновить подписку на этом устройстве";
+      setNotificationStatus("Фоновые уведомления включены на этом устройстве.");
+    } catch (error) {
+      setNotificationStatus(error.message);
+    }
   });
 
+  disablePushNotifications?.addEventListener("click", async () => {
+    try {
+      const registration = await navigator.serviceWorker.getRegistration("/");
+      const subscription = await registration?.pushManager.getSubscription();
+      if (subscription) {
+        const response = await fetch("/api/push/subscriptions", {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfToken,
+          },
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        if (!response.ok) {
+          throw new Error("Не удалось отключить push-подписку на сервере.");
+        }
+        await subscription.unsubscribe();
+      }
+      disablePushNotifications.hidden = true;
+      enableBrowserNotifications.textContent = "Включить уведомления";
+      setNotificationStatus("Фоновые уведомления отключены на этом устройстве.");
+    } catch (error) {
+      setNotificationStatus(error.message);
+    }
+  });
+
+  updatePushControls();
   window.setInterval(() => {
     refreshNotifications(true);
   }, 30_000);

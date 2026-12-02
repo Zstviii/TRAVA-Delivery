@@ -4,6 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="csrf-token" content="{{ csrf_token }}">
+    <meta name="theme-color" content="#173d31">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
     <title>{% block title %}TRAVA{% endblock %}</title>
     <style>
         :root { color-scheme: light; font-family: system-ui, sans-serif; color: #23332d; background: #f3f6f4; }
@@ -56,7 +59,9 @@
     <section class="notifications" aria-label="Уведомления">
         <h2>Уведомления</h2>
         <span id="notification-count" aria-live="polite">{{ unread_notification_count }}</span>
-        <button id="enable-browser-notifications" class="secondary" type="button">Разрешить уведомления браузера</button>
+        <button id="enable-browser-notifications" class="secondary" type="button">Включить уведомления</button>
+        <button id="disable-push-notifications" class="secondary" type="button" hidden>Отключить на этом устройстве</button>
+        <p id="notification-status" class="muted" aria-live="polite"></p>
         <ul id="notification-list">
             {% for notification in notification_items %}
             <li data-notification-id="{{ notification.id }}" data-read="{{ 'true' if notification.read_at else 'false' }}">

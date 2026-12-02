@@ -1,9 +1,11 @@
+import base64
 import io
 import tempfile
 import unittest
 from datetime import date
 from contextlib import redirect_stderr
 from pathlib import Path
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from unittest.mock import patch
 
 from Module.order_storage import DATABASE_PATH, OrderStore
@@ -16,6 +18,7 @@ from Module.web_app import (
     main,
 )
 from Module.web_auth import WebAuthStore
+from Module.web_push import VapidConfig
 
 
 ADMIN_PASSWORD = "Correct-Horse-Battery-1"
@@ -225,17 +228,38 @@ class WebAppTests(unittest.TestCase):
         courier_id = self.order_store.add_courier(
             "Вера", "+7 911 111-11-11"
         )
-        self.auth_store.create_user(
+        courier_user = self.auth_store.create_user(
             "vera", STAFF_PASSWORD, "courier", courier_id
+        )
+        self.auth_store.save_push_subscription(
+            courier_user["id"],
+            {
+                "endpoint": "https://fcm.googleapis.com/send/test",
+                "keys": {
+                    "p256dh": base64.urlsafe_b64encode(
+                        b"\x04" + bytes(range(1, 65))
+                    ).decode("ascii").rstrip("="),
+                    "auth": base64.urlsafe_b64encode(
+                        bytes(range(16))
+                    ).decode("ascii").rstrip("="),
+                },
+            },
+        )
+        self.app.config["WEB_PUSH_CONFIG"] = VapidConfig(
+            Path("/not-read-by-mock.pem"),
+            "mailto:admin@example.invalid",
+            "public-key",
         )
         order_id = self.create_order("Не показывать в уведомлении")
         admin_csrf = self.login(self.client, "owner", ADMIN_PASSWORD)
 
-        assigned = self.client.patch(
-            f"/api/orders/{order_id}/assignment",
-            json={"courier_phone": "+7 911 111-11-11"},
-            headers={"X-CSRF-Token": admin_csrf},
-        )
+        with patch("Module.web_app.send_web_push") as send_push:
+            assigned = self.client.patch(
+                f"/api/orders/{order_id}/assignment",
+                json={"courier_phone": "+7 911 111-11-11"},
+                headers={"X-CSRF-Token": admin_csrf},
+            )
+        send_push.assert_called_once()
         self.assertEqual(assigned.status_code, 200)
 
         courier_client = self.app.test_client()
@@ -269,6 +293,126 @@ class WebAppTests(unittest.TestCase):
             admin_notifications.json["notifications"][0]["title"],
             "Обновлён статус заказа",
         )
+
+    def test_push_api_stores_subscription_encrypted_for_logged_in_user(self):
+        csrf_token = self.login(self.client, "owner", ADMIN_PASSWORD)
+        subscription = {
+            "endpoint": "https://fcm.googleapis.com/send/browser-token",
+            "keys": {
+                "p256dh": base64.urlsafe_b64encode(
+                    b"\x04" + bytes(range(1, 65))
+                ).decode("ascii").rstrip("="),
+                "auth": base64.urlsafe_b64encode(
+                    bytes(range(16))
+                ).decode("ascii").rstrip("="),
+            },
+        }
+        config = self.client.get("/api/push/config")
+        self.assertFalse(config.json["enabled"])
+        disabled = self.client.post(
+            "/api/push/subscriptions",
+            json={"subscription": subscription},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(disabled.status_code, 503)
+
+        self.app.config["WEB_PUSH_CONFIG"] = VapidConfig(
+            Path("/not-read-by-mock.pem"),
+            "mailto:admin@example.invalid",
+            "public-key",
+        )
+        config = self.client.get("/api/push/config")
+        self.assertTrue(config.json["enabled"])
+        self.assertEqual(config.json["public_key"], "public-key")
+
+        response = self.client.post(
+            "/api/push/subscriptions",
+            json={"subscription": subscription},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(response.status_code, 201)
+        saved = self.auth_store.list_push_subscriptions(self.admin_id)
+        self.assertEqual(saved[0]["endpoint"], subscription["endpoint"])
+
+        with self.order_store._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT endpoint, p256dh, auth
+                FROM web_push_subscriptions
+                """
+            ).fetchone()
+        self.assertNotEqual(row["endpoint"], subscription["endpoint"])
+        self.assertTrue(row["endpoint"].startswith("enc:v1:"))
+        self.assertTrue(row["p256dh"].startswith("enc:v1:"))
+        self.assertTrue(row["auth"].startswith("enc:v1:"))
+
+        removed = self.client.delete(
+            "/api/push/subscriptions",
+            json={"endpoint": subscription["endpoint"]},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(removed.status_code, 200)
+        self.assertEqual(self.auth_store.list_push_subscriptions(self.admin_id), [])
+
+    def test_push_provider_failure_keeps_order_and_in_app_notification(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        courier_user = self.auth_store.create_user(
+            "vera", STAFF_PASSWORD, "courier", courier_id
+        )
+        self.auth_store.save_push_subscription(
+            courier_user["id"],
+            {
+                "endpoint": "https://fcm.googleapis.com/send/test",
+                "keys": {
+                    "p256dh": base64.urlsafe_b64encode(
+                        b"\x04" + bytes(range(1, 65))
+                    ).decode("ascii").rstrip("="),
+                    "auth": base64.urlsafe_b64encode(
+                        bytes(range(16))
+                    ).decode("ascii").rstrip("="),
+                },
+            },
+        )
+        self.app.config["WEB_PUSH_CONFIG"] = VapidConfig(
+            Path("/not-read-by-mock.pem"),
+            "mailto:admin@example.invalid",
+            "public-key",
+        )
+        order_id = self.create_order("Push недоступен")
+        admin_csrf = self.login(self.client, "owner", ADMIN_PASSWORD)
+
+        with patch(
+            "Module.web_app.send_web_push",
+            side_effect=RequestsConnectionError("push service unavailable"),
+        ):
+            assigned = self.client.patch(
+                f"/api/orders/{order_id}/assignment",
+                json={"courier_phone": "+7 911 111-11-11"},
+                headers={"X-CSRF-Token": admin_csrf},
+            )
+
+        self.assertEqual(assigned.status_code, 200)
+        self.assertEqual(
+            self.order_store.get_order(order_id)["courier_id"],
+            courier_id,
+        )
+        courier_client = self.app.test_client()
+        self.login(courier_client, "vera", STAFF_PASSWORD)
+        notifications = courier_client.get("/api/notifications")
+        self.assertEqual(notifications.json["unread_count"], 1)
+
+    def test_service_worker_is_available_at_root_scope(self):
+        response = self.client.get("/service-worker.js")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Service-Worker-Allowed"], "/")
+        self.assertIn(b"showNotification", response.data)
+        response.close()
+        manifest = self.client.get("/static/manifest.webmanifest")
+        self.assertEqual(manifest.status_code, 200)
+        manifest.close()
 
     def test_admin_can_manage_zones_from_web(self):
         csrf_token = self.login(self.client, "owner", ADMIN_PASSWORD)

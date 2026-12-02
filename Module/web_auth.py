@@ -11,6 +11,8 @@ from typing import Iterator
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, VerifyMismatchError
 
+from Module.data_protection import PersonalDataCipher
+from Module.web_push import validate_push_endpoint, validate_push_subscription
 
 ROLES = {"admin", "florist", "courier"}
 SESSION_LIFETIME = timedelta(hours=8)
@@ -24,10 +26,16 @@ class AuthenticationError(ValueError):
 
 
 class WebAuthStore:
-    def __init__(self, database_path: str | Path):
+    def __init__(
+        self,
+        database_path: str | Path,
+        *,
+        data_cipher: PersonalDataCipher | None = None,
+    ):
         self.database_path = Path(database_path)
         self.hasher = PasswordHasher()
         self._dummy_hash = self.hasher.hash(secrets.token_urlsafe(32))
+        self.data_cipher = data_cipher
         self._initialize()
 
     def _connect(self):
@@ -44,6 +52,9 @@ class WebAuthStore:
                 yield connection
         finally:
             connection.close()
+
+    def set_data_cipher(self, data_cipher: PersonalDataCipher) -> None:
+        self.data_cipher = data_cipher
 
     def _initialize(self) -> None:
         with self._connection() as connection:
@@ -91,6 +102,17 @@ class WebAuthStore:
                     created_at TEXT NOT NULL,
                     read_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS web_push_subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL
+                        REFERENCES web_users(id) ON DELETE CASCADE,
+                    endpoint_lookup TEXT NOT NULL UNIQUE,
+                    endpoint TEXT NOT NULL,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_web_sessions_user
                     ON web_sessions(user_id);
                 CREATE INDEX IF NOT EXISTS idx_web_sessions_expiry
@@ -102,6 +124,8 @@ class WebAuthStore:
                     WHERE role = 'courier' AND courier_id IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS idx_web_notifications_user
                     ON web_notifications(user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_web_push_subscriptions_user
+                    ON web_push_subscriptions(user_id);
                 """
             )
 
@@ -516,6 +540,10 @@ class WebAuthStore:
             )
             if not is_active:
                 connection.execute(
+                    "DELETE FROM web_push_subscriptions WHERE user_id = ?",
+                    (user_id,),
+                )
+                connection.execute(
                     "DELETE FROM web_sessions WHERE user_id = ?",
                     (user_id,),
                 )
@@ -523,6 +551,16 @@ class WebAuthStore:
     def deactivate_courier_accounts(self, courier_id: int) -> None:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                DELETE FROM web_push_subscriptions
+                WHERE user_id IN (
+                    SELECT id FROM web_users
+                    WHERE role = 'courier' AND courier_id = ?
+                )
+                """,
+                (courier_id,),
+            )
             connection.execute(
                 """
                 DELETE FROM web_sessions
@@ -659,3 +697,112 @@ class WebAuthStore:
                 (user_id,),
             ).fetchone()
         return int(row["count"])
+
+    def save_push_subscription(
+        self,
+        user_id: int,
+        subscription: object,
+    ) -> None:
+        if (
+            isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id <= 0
+        ):
+            raise ValueError("Некорректная учётная запись.")
+        normalized = validate_push_subscription(subscription)
+        if self.data_cipher is None:
+            raise RuntimeError("Защита push-подписок не настроена.")
+        now = datetime.now(UTC).isoformat()
+        endpoint = str(normalized["endpoint"])
+        p256dh = str(normalized["p256dh"])
+        auth = str(normalized["auth"])
+        with self._connection() as connection:
+            user = connection.execute(
+                "SELECT 1 FROM web_users WHERE id = ? AND is_active = 1",
+                (user_id,),
+            ).fetchone()
+            if user is None:
+                raise LookupError("Активная учётная запись не найдена.")
+            connection.execute(
+                """
+                INSERT INTO web_push_subscriptions (
+                    user_id, endpoint_lookup, endpoint, p256dh, auth,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(endpoint_lookup) DO UPDATE SET
+                    user_id = excluded.user_id,
+                    endpoint = excluded.endpoint,
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    self.data_cipher.lookup("web_push.endpoint", endpoint),
+                    self.data_cipher.encrypt("web_push.endpoint", endpoint),
+                    self.data_cipher.encrypt("web_push.p256dh", p256dh),
+                    self.data_cipher.encrypt("web_push.auth", auth),
+                    now,
+                    now,
+                ),
+            )
+
+    def list_push_subscriptions(
+        self,
+        user_id: int,
+    ) -> list[dict[str, object]]:
+        if self.data_cipher is None:
+            raise RuntimeError("Защита push-подписок не настроена.")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, endpoint, p256dh, auth
+                FROM web_push_subscriptions
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchall()
+        return [
+            {
+                "id": int(row["id"]),
+                "endpoint": self.data_cipher.decrypt(
+                    "web_push.endpoint", row["endpoint"]
+                ),
+                "p256dh": self.data_cipher.decrypt(
+                    "web_push.p256dh", row["p256dh"]
+                ),
+                "auth": self.data_cipher.decrypt(
+                    "web_push.auth", row["auth"]
+                ),
+            }
+            for row in rows
+        ]
+
+    def remove_push_subscription(
+        self,
+        user_id: int,
+        endpoint: object,
+    ) -> None:
+        normalized_endpoint = validate_push_endpoint(endpoint)
+        if self.data_cipher is None:
+            raise RuntimeError("Защита push-подписок не настроена.")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                DELETE FROM web_push_subscriptions
+                WHERE user_id = ? AND endpoint_lookup = ?
+                """,
+                (
+                    user_id,
+                    self.data_cipher.lookup(
+                        "web_push.endpoint", normalized_endpoint
+                    ),
+                ),
+            )
+
+    def delete_push_subscription(self, subscription_id: int) -> None:
+        with self._connection() as connection:
+            connection.execute(
+                "DELETE FROM web_push_subscriptions WHERE id = ?",
+                (subscription_id,),
+            )

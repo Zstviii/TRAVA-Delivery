@@ -10,6 +10,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from pywebpush import WebPushException
+from requests.exceptions import RequestException
 from flask import (
     Flask,
     abort,
@@ -29,6 +31,7 @@ from Module.navigation_links import build_navigation_links
 from Module.order_storage import DATABASE_PATH, OrderStore
 from Module.web_migration import import_legacy_database
 from Module.web_auth import WebAuthStore
+from Module.web_push import load_vapid_config, send_web_push
 
 
 SESSION_COOKIE = "trava_session"
@@ -243,6 +246,8 @@ def _format_payment_amount(amount_kopecks: int | None) -> str:
 def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
     app = Flask(__name__, template_folder="templates")
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+    auth_store.set_data_cipher(order_store.data_cipher)
+    app.config["WEB_PUSH_CONFIG"] = load_vapid_config()
 
     @app.before_request
     def load_current_session():
@@ -356,12 +361,49 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
     ) -> None:
         for user in users:
             if user["is_active"]:
-                auth_store.create_notification(
-                    int(user["id"]),
+                user_id = int(user["id"])
+                notification_id = auth_store.create_notification(
+                    user_id,
                     title,
                     body,
                     order_id=order_id,
                 )
+                push_config = app.config["WEB_PUSH_CONFIG"]
+                if push_config is None:
+                    continue
+                for subscription in auth_store.list_push_subscriptions(user_id):
+                    try:
+                        send_web_push(
+                            subscription,
+                            {
+                                "title": title,
+                                "body": body,
+                                "url": "/",
+                                "tag": f"trava-notification-{notification_id}",
+                            },
+                            push_config,
+                        )
+                    except WebPushException as error:
+                        status = (
+                            error.response.status_code
+                            if error.response is not None
+                            else None
+                        )
+                        if status in {404, 410}:
+                            auth_store.delete_push_subscription(
+                                int(subscription["id"])
+                            )
+                        app.logger.warning(
+                            "Web Push delivery failed (HTTP %s); "
+                            "in-app notification is retained.",
+                            status or "unknown",
+                        )
+                    except RequestException as error:
+                        app.logger.warning(
+                            "Web Push network failure (%s); "
+                            "in-app notification is retained.",
+                            type(error).__name__,
+                        )
 
     def notify_courier_assignment(order: dict[str, object]) -> None:
         courier_id = order.get("courier_id")
@@ -589,6 +631,60 @@ def create_app(order_store: OrderStore, auth_store: WebAuthStore) -> Flask:
                 int(g.current_user["id"])
             ),
         )
+
+    @app.get("/api/push/config")
+    @login_required
+    def api_push_config():
+        push_config = app.config["WEB_PUSH_CONFIG"]
+        return jsonify(
+            enabled=push_config is not None,
+            public_key=push_config.public_key if push_config else None,
+        )
+
+    @app.post("/api/push/subscriptions")
+    @login_required
+    def api_save_push_subscription():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        if app.config["WEB_PUSH_CONFIG"] is None:
+            return _error("Web Push не настроен администратором.", 503)
+        try:
+            body = _read_object_json()
+            auth_store.save_push_subscription(
+                int(g.current_user["id"]),
+                body.get("subscription"),
+            )
+        except (ValueError, LookupError) as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(status="subscribed"), 201
+
+    @app.delete("/api/push/subscriptions")
+    @login_required
+    def api_remove_push_subscription():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            auth_store.remove_push_subscription(
+                int(g.current_user["id"]),
+                body.get("endpoint"),
+            )
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(status="unsubscribed")
+
+    @app.get("/service-worker.js")
+    def service_worker():
+        response = make_response(app.send_static_file("service-worker.js"))
+        response.headers["Service-Worker-Allowed"] = "/"
+        response.headers["Content-Type"] = "application/javascript"
+        return response
 
     @app.patch("/api/notifications/<int:notification_id>/read")
     @login_required
@@ -1588,7 +1684,13 @@ def main(argv: list[str] | None = None) -> int:
             threaded=True,
             use_reloader=False,
         )
-    except (DataProtectionError, OSError, sqlite3.Error, ValueError) as error:
+    except (
+        DataProtectionError,
+        OSError,
+        RuntimeError,
+        sqlite3.Error,
+        ValueError,
+    ) as error:
         print(f"Ошибка запуска TRAVA Web/API: {error}", file=sys.stderr)
         return 1
     return 0
