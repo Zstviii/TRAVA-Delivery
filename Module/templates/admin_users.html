@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Сотрудники · TRAVA{% endblock %}
+{% block content %}
+<h1>Учётные записи сотрудников</h1>
+<p class="muted">У каждого сотрудника свой логин. Регистрация новых пользователей доступна только администратору.</p>
+{% if error %}<p class="error">{{ error }}</p>{% endif %}
+<section>
+    <h2>Сотрудники</h2>
+    <table>
+        <thead><tr><th>Логин</th><th>Роль</th><th>Связанный курьер</th><th>Статус</th><th></th></tr></thead>
+        <tbody>
+        {% for user in users %}
+            <tr>
+                <td>{{ user.username }}</td>
+                <td>{{ role_labels[user.role] }}</td>
+                <td>{{ user.courier_name or "—" }}</td>
+                <td>{{ "Активен" if user.is_active else "Отключён" }}</td>
+                <td>
+                    {% if user.id != current_user.id %}
+                    <form method="post" action="{{ url_for('admin_set_user_active', user_id=user.id) }}">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                        <input type="hidden" name="is_active" value="{{ 'false' if user.is_active else 'true' }}">
+                        <button class="secondary" type="submit">{{ "Отключить" if user.is_active else "Включить" }}</button>
+                    </form>
+                    {% else %}<span class="muted">Вы</span>{% endif %}
+                </td>
+            </tr>
+        {% else %}
+            <tr><td colspan="5">Пользователей пока нет.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+</section>
+<section>
+    <h2>Создать профиль</h2>
+    <form class="grid" method="post" action="{{ url_for('admin_create_user') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Логин
+            <input name="username" required minlength="3" maxlength="32" autocomplete="off">
+        </label>
+        <label>Пароль для входа (12–128 символов)
+            <input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password">
+        </label>
+        <label>Роль
+            <select name="role" required>
+                <option value="florist">Флорист</option>
+                <option value="courier">Курьер</option>
+                <option value="admin">Администратор</option>
+            </select>
+        </label>
+        <label>Связанный профиль курьера
+            <select name="courier_id">
+                <option value="">Не связывать</option>
+                {% for courier in couriers %}
+                <option value="{{ courier.id }}">{{ courier.name }} · {{ courier.phone }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <div><button type="submit">Создать профиль</button></div>
+    </form>
+    {% if not couriers %}<p class="muted">Активные профили курьеров для связи появятся после добавления в локальной базе TRAVA.</p>{% endif %}
+</section>
+{% endblock %}

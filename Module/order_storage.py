@@ -802,6 +802,47 @@ class OrderStore:
             ).fetchall()
         return [self._decode_order_row(row) for row in rows]
 
+    def list_orders_for_courier(
+        self,
+        courier_id: int,
+        order_date: date | str,
+    ) -> list[dict[str, object]]:
+        if (
+            isinstance(courier_id, bool)
+            or not isinstance(courier_id, int)
+            or courier_id <= 0
+        ):
+            raise ValueError("Некорректный курьер.")
+        requested_date = (
+            order_date.isoformat() if isinstance(order_date, date) else order_date
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT o.id, o.order_no, o.recipient, o.phone, o.street_address,
+                       o.floor, o.apartment, o.intercom, o.order_date,
+                       o.delivery_time, o.delivery_time_end, o.status,
+                       o.comment, o.courier_id, o.zone_id,
+                       o.zone_source, o.zone_detection_status, o.latitude,
+                       o.longitude, c.name AS courier_name,
+                       c.phone AS courier_phone, z.name AS zone_name
+                FROM orders AS o
+                JOIN couriers AS c
+                    ON c.id = o.courier_id AND c.is_active = 1
+                LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
+                WHERE o.courier_id = ? AND o.order_date = ?
+                  AND o.status NOT IN (
+                      'delivered', 'Delivered', 'DELIVERED',
+                      'доставлен', 'Доставлен', 'ДОСТАВЛЕН',
+                      'доставлено', 'Доставлено', 'ДОСТАВЛЕНО'
+                  )
+                ORDER BY CASE WHEN o.delivery_time = '' THEN 1 ELSE 0 END,
+                         o.delivery_time, o.id
+                """,
+                (courier_id, requested_date),
+            ).fetchall()
+        return [self._decode_order_row(row) for row in rows]
+
     def get_order_counts(self, order_date: date | str) -> dict[str, int]:
         requested_date = (
             order_date.isoformat() if isinstance(order_date, date) else order_date
@@ -875,6 +916,35 @@ class OrderStore:
                 WHERE o.id = ?
                 """,
                 (order_id,),
+            ).fetchone()
+        return self._decode_order_row(row) if row is not None else None
+
+    def get_order_for_courier(
+        self,
+        order_id: int,
+        courier_id: int,
+    ) -> dict[str, object] | None:
+        if (
+            isinstance(order_id, bool)
+            or not isinstance(order_id, int)
+            or order_id <= 0
+            or isinstance(courier_id, bool)
+            or not isinstance(courier_id, int)
+            or courier_id <= 0
+        ):
+            raise ValueError("Некорректный заказ или курьер.")
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT o.*, c.name AS courier_name, c.phone AS courier_phone,
+                       z.name AS zone_name
+                FROM orders AS o
+                JOIN couriers AS c
+                    ON c.id = o.courier_id AND c.is_active = 1
+                LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
+                WHERE o.id = ? AND o.courier_id = ?
+                """,
+                (order_id, courier_id),
             ).fetchone()
         return self._decode_order_row(row) if row is not None else None
 
@@ -1917,6 +1987,80 @@ class OrderStore:
                 WHERE id = ?
                 """,
                 (status, completed_at, completed_at, order_id),
+            )
+            updated = connection.execute(
+                """
+                SELECT o.*, c.name AS courier_name, c.phone AS courier_phone,
+                       z.name AS zone_name
+                FROM orders AS o
+                LEFT JOIN couriers AS c ON c.id = o.courier_id
+                LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
+                WHERE o.id = ?
+                """,
+                (order_id,),
+            ).fetchone()
+        return {"changed": True, "order": self._decode_order_row(updated)}
+
+    def set_order_status_for_courier(
+        self,
+        order_id: int,
+        courier_id: int,
+        status: str,
+    ) -> dict[str, object]:
+        if (
+            isinstance(order_id, bool)
+            or not isinstance(order_id, int)
+            or order_id <= 0
+            or isinstance(courier_id, bool)
+            or not isinstance(courier_id, int)
+            or courier_id <= 0
+        ):
+            raise ValueError("Некорректный заказ или курьер.")
+        if status not in {"Доставляется", "Доставлен"}:
+            raise ValueError("Курьеру недоступен выбранный статус.")
+
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT o.*, c.id AS assigned_courier_id,
+                       c.name AS courier_name, c.phone AS courier_phone,
+                       z.name AS zone_name
+                FROM orders AS o
+                JOIN couriers AS c
+                    ON c.id = o.courier_id AND c.is_active = 1
+                LEFT JOIN delivery_zones AS z ON z.id = o.zone_id
+                WHERE o.id = ? AND o.courier_id = ?
+                """,
+                (order_id, courier_id),
+            ).fetchone()
+            if row is None:
+                raise LookupError("Заказ не найден.")
+
+            current_status = row["status"]
+            if current_status == status or (
+                current_status == "Доставлен" and status == "Доставляется"
+            ):
+                return {"changed": False, "order": self._decode_order_row(row)}
+
+            allowed_next_status = {
+                "Взят курьером": "Доставляется",
+                "Доставляется": "Доставлен",
+            }.get(current_status)
+            if allowed_next_status != status:
+                raise ValueError("Заказ больше не доступен для изменения.")
+
+            delivered_at = row["delivered_at"]
+            completed_at = row["completed_at"]
+            if status == "Доставлен":
+                delivered_at = completed_at = datetime.now(UTC).isoformat()
+            connection.execute(
+                """
+                UPDATE orders
+                SET status = ?, delivered_at = ?, completed_at = ?
+                WHERE id = ? AND courier_id = ?
+                """,
+                (status, delivered_at, completed_at, order_id, courier_id),
             )
             updated = connection.execute(
                 """

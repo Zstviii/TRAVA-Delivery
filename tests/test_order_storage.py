@@ -187,6 +187,40 @@ class OrderStoreTests(unittest.TestCase):
             {"total": 1, "delivered": 0},
         )
 
+    def test_web_courier_can_only_see_and_advance_own_assigned_orders(self):
+        first_courier_id = self.store.add_courier(
+            "Первый курьер", "+7 911 111-11-11"
+        )
+        second_courier_id = self.store.add_courier(
+            "Второй курьер", "+7 922 222-22-22"
+        )
+        first_order_id = self.create_order(order_date=date.today())
+        second_order_id = self.create_order(order_date=date.today())
+        self.store.assign_courier(first_order_id, "+7 911 111-11-11")
+        self.store.assign_courier(second_order_id, "+7 922 222-22-22")
+
+        first_orders = self.store.list_orders_for_courier(
+            first_courier_id, date.today()
+        )
+        self.assertEqual([order["id"] for order in first_orders], [first_order_id])
+        with self.assertRaisesRegex(LookupError, "не найден"):
+            self.store.set_order_status_for_courier(
+                second_order_id, first_courier_id, "Доставляется"
+            )
+
+        started = self.store.set_order_status_for_courier(
+            first_order_id, first_courier_id, "Доставляется"
+        )
+        self.assertEqual(started["order"]["status"], "Доставляется")
+        delivered = self.store.set_order_status_for_courier(
+            first_order_id, first_courier_id, "Доставлен"
+        )
+        self.assertEqual(delivered["order"]["status"], "Доставлен")
+        self.assertIsNotNone(delivered["order"]["delivered_at"])
+        self.assertEqual(
+            self.store.list_orders_for_courier(first_courier_id, date.today()), []
+        )
+
     def test_delete_order_removes_existing_order_and_rejects_missing_id(self):
         order_id = self.create_order()
 
