@@ -1,10 +1,13 @@
 {
+  "groups": {
+    "group:trava-staff": []
+  },
   "tagOwners": {
     "tag:trava-store": ["trava-admin@"]
   },
   "grants": [
     {
-      "src": ["autogroup:member"],
+      "src": ["group:trava-staff"],
       "dst": ["tag:trava-store"],
       "ip": ["tcp:5050"]
     }
