@@ -11,6 +11,27 @@ const headerNotifications = document.getElementById("header-notifications");
 const csrfToken =
   document.querySelector('meta[name="csrf-token"]')?.content ?? "";
 
+function positionNotificationPanel() {
+  const summary = headerNotifications?.querySelector("summary");
+  const panel = headerNotifications?.querySelector(".notification-content");
+  if (!headerNotifications?.open || !summary || !panel) return;
+
+  const summaryRect = summary.getBoundingClientRect();
+  const containerRect = headerNotifications.getBoundingClientRect();
+  const width = Math.min(440, window.innerWidth - 24);
+  const left = Math.max(
+    12,
+    Math.min(summaryRect.left, window.innerWidth - width - 12)
+  );
+  panel.style.width = `${width}px`;
+  panel.style.left = `${left - containerRect.left}px`;
+  panel.style.right = "auto";
+  panel.style.transform = "none";
+}
+
+headerNotifications?.addEventListener("toggle", positionNotificationPanel);
+window.addEventListener("resize", positionNotificationPanel);
+
 if (notificationList && notificationCount) {
   let latestNotificationId = Math.max(
     0,

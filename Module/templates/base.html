@@ -20,6 +20,8 @@
         <a class="nav-link {% if request.endpoint in ['zones_page', 'zones_map_page'] %}active{% endif %}" href="{{ url_for('zones_page') }}">Зоны</a>
         {% elif current_user.role == "courier" and current_user.courier_id %}
         <a class="nav-link {% if request.endpoint == 'courier_history_page' %}active{% endif %}" href="{{ url_for('courier_history_page', courier_id=current_user.courier_id) }}">История</a>
+        {% elif current_user.role == "florist" %}
+        <a class="nav-link {% if request.endpoint in ['courier_payments_page', 'courier_history_page'] %}active{% endif %}" href="{{ url_for('courier_payments_page') }}">Выплаты</a>
         {% endif %}
     </nav>
     <details id="header-notifications" class="header-notifications notifications-panel" {% if unread_notification_count %}data-unread="true"{% endif %}>

@@ -988,7 +988,7 @@ def create_app(
         return jsonify(status="ok")
 
     @app.get("/api/admin/couriers/<int:courier_id>/history")
-    @roles_required("admin")
+    @roles_required("admin", "florist")
     def api_courier_history(courier_id: int):
         raw_date = request.args.get("date", date.today().isoformat())
         try:
@@ -1014,7 +1014,7 @@ def create_app(
         )
 
     @app.put("/api/admin/couriers/<int:courier_id>/history/amounts")
-    @roles_required("admin")
+    @roles_required("admin", "florist")
     def api_save_courier_amounts(courier_id: int):
         csrf_error = require_csrf()
         if csrf_error is not None:
@@ -1050,7 +1050,7 @@ def create_app(
     @app.patch(
         "/api/admin/couriers/<int:courier_id>/orders/<int:order_id>/payment"
     )
-    @roles_required("admin")
+    @roles_required("admin", "florist")
     def api_set_courier_payment(courier_id: int, order_id: int):
         csrf_error = require_csrf()
         if csrf_error is not None:
@@ -1346,9 +1346,10 @@ def create_app(
         missing_amount_count = sum(
             order["delivery_fee_kopecks"] is None for order in orders
         )
+        can_manage_history = g.current_user["role"] in {"admin", "florist"}
         overdue_unpaid = (
             order_store.list_courier_unpaid_history(courier_id, delivery_date)
-            if g.current_user["role"] == "admin"
+            if can_manage_history
             else []
         )
         return (
@@ -1357,7 +1358,7 @@ def create_app(
                 courier=courier,
                 delivery_date=delivery_date.isoformat(),
                 orders=orders,
-                can_manage_history=g.current_user["role"] == "admin",
+                can_manage_history=can_manage_history,
                 total_amount_display=_format_payment_amount(total_amount),
                 unpaid_amount_display=_format_payment_amount(unpaid_amount),
                 missing_amount_count=missing_amount_count,
@@ -1377,7 +1378,7 @@ def create_app(
         )
 
     @app.get("/couriers/<int:courier_id>/history")
-    @roles_required("admin", "courier")
+    @roles_required("admin", "florist", "courier")
     def courier_history_page(courier_id: int):
         if (
             g.current_user["role"] == "courier"
@@ -1395,8 +1396,16 @@ def create_app(
             notice=request.args.get("notice", ""),
         )
 
+    @app.get("/courier-payments")
+    @roles_required("admin", "florist")
+    def courier_payments_page():
+        return render_template(
+            "courier_payments.html",
+            couriers=order_store.list_couriers(include_archived=True),
+        )
+
     @app.post("/couriers/<int:courier_id>/history/amounts")
-    @roles_required("admin")
+    @roles_required("admin", "florist")
     def save_courier_amounts_page(courier_id: int):
         csrf_error = require_csrf()
         if csrf_error is not None:
@@ -1435,7 +1444,7 @@ def create_app(
     @app.post(
         "/couriers/<int:courier_id>/history/<int:order_id>/payment"
     )
-    @roles_required("admin")
+    @roles_required("admin", "florist")
     def set_courier_payment_page(courier_id: int, order_id: int):
         csrf_error = require_csrf()
         if csrf_error is not None:

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Выплаты курьерам{% endblock %}
+{% block content %}
+<div class="page-heading">
+    <div><p class="eyebrow">Финансы</p><h1>Выплаты курьерам</h1><p class="page-subtitle">История доставок, начисления и статус оплаты.</p></div>
+</div>
+<section>
+    <div class="table-wrap"><table>
+        <thead><tr><th>Курьер</th><th>Телефон</th><th>Статус</th><th></th></tr></thead>
+        <tbody>
+        {% for courier in couriers %}
+        <tr>
+            <td>{{ courier.name }}</td>
+            <td>{{ courier.phone }}</td>
+            <td>{{ "Активен" if courier.is_active else "В архиве" }}</td>
+            <td><a class="button button-secondary button-small" href="{{ url_for('courier_history_page', courier_id=courier.id) }}">Открыть выплаты</a></td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="muted">Курьеров пока нет.</td></tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+</section>
+{% endblock %}

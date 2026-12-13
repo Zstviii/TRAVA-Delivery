@@ -554,6 +554,50 @@ class WebAppTests(unittest.TestCase):
         self.assertNotIn("Сохранить суммы".encode(), own_history.data)
         self.assertEqual(other_history.status_code, 403)
 
+    def test_florist_can_manage_courier_payments_but_not_staff_accounts(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        order_id = self.create_order("Доставка курьера")
+        self.order_store.assign_courier(order_id, "+7 911 111-11-11")
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставляется"
+        )
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставлен"
+        )
+        self.auth_store.create_user("florist.pay", STAFF_PASSWORD, "florist")
+        client = self.app.test_client()
+        csrf_token = self.login(client, "florist.pay", STAFF_PASSWORD)
+
+        payments = client.get("/courier-payments")
+        history = client.get(f"/couriers/{courier_id}/history")
+        self.assertEqual(payments.status_code, 200)
+        self.assertIn("Вера".encode(), payments.data)
+        self.assertEqual(history.status_code, 200)
+        self.assertIn("Сохранить суммы".encode(), history.data)
+
+        saved = client.post(
+            f"/couriers/{courier_id}/history/amounts",
+            data={
+                "csrf_token": csrf_token,
+                "delivery_date": date.today().isoformat(),
+                f"amount_{order_id}": "250,00",
+            },
+        )
+        self.assertEqual(saved.status_code, 302)
+        paid = client.post(
+            f"/couriers/{courier_id}/history/{order_id}/payment",
+            data={
+                "csrf_token": csrf_token,
+                "delivery_date": date.today().isoformat(),
+                "is_paid": "true",
+            },
+        )
+        self.assertEqual(paid.status_code, 302)
+        self.assertTrue(self.order_store.get_order(order_id)["is_paid"])
+        self.assertEqual(client.get("/admin/users").status_code, 403)
+
     def test_courier_dashboard_metrics_are_limited_to_its_deliveries(self):
         courier_id = self.order_store.add_courier(
             "Вера", "+7 911 111-11-11"

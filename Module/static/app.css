@@ -33,7 +33,7 @@ button { cursor: pointer; }
 .header-notifications.notifications-panel { align-self: center; overflow: visible; margin: 0; }
 .header-notifications[open] { overflow: visible; }
 .header-notifications summary { min-height: 40px; padding: 0 10px; border: 1px solid #dce7dc; border-radius: 9px; background: #edf4ed; }
-.header-notifications .notification-content { position: absolute; z-index: 30; top: calc(100% + 10px); right: 0; width: min(440px, calc(100vw - 32px)); border: 1px solid var(--line); border-radius: 12px; background: #fff; box-shadow: 0 14px 34px rgba(28,54,41,.14); }
+.header-notifications .notification-content { position: absolute; z-index: 30; top: calc(100% + 10px); right: 0; width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 110px); overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 12px; background: #fff; box-shadow: 0 14px 34px rgba(28,54,41,.14); }
 .header-notifications .notification-toolbar { align-items: center; }
 .header-notifications .notification-content { padding: 12px 17px 14px; }
 .account-menu { margin-left: 0; }
@@ -109,7 +109,7 @@ select[multiple] { min-height: 145px; }
 .notification-list li { display: flex; align-items: flex-start; gap: 11px; padding: 12px 0; border-top: 1px solid #edf0ec; }
 .notification-dot { width: 7px; height: 7px; flex: 0 0 7px; margin-top: 6px; border-radius: 50%; background: #64a078; }
 .notification-list [data-read="true"] .notification-dot { background: #d5dcd5; }
-.notification-copy { flex: 1; }
+.notification-copy { min-width: 0; flex: 1; overflow-wrap: anywhere; }
 .notification-copy strong { font-size: 13px; }
 .notification-copy p { margin: 2px 0 3px; color: #647168; font-size: 13px; }
 .notification-copy small { color: #9aa39c; font-size: 11px; }
@@ -208,7 +208,7 @@ td .button { white-space: nowrap; }
     .header-notifications { margin-left: auto; }
     .header-notifications .header-notification-label { display: none; }
     .header-notifications summary { gap: 6px; }
-    .header-notifications .notification-content { right: -70px; }
+    .header-notifications .notification-content { right: 0; max-width: calc(100vw - 24px); max-height: calc(100vh - 96px); }
     .account-menu { margin-left: 0; }
     .brand { min-width: auto; }
     .brand-copy small, .account-copy { display: none; }
@@ -227,7 +227,7 @@ td .button { white-space: nowrap; }
     .account-menu { order: 1; }
     .header-notifications summary { min-height: 36px; padding: 0 8px; }
     .header-notifications .notification-summary { display: none; }
-    .header-notifications .notification-content { position: absolute; top: calc(100% + 8px); right: auto; left: 50%; width: calc(100vw - 24px); max-height: calc(100vh - 90px); overflow-y: auto; transform: translateX(-50%); }
+    .header-notifications .notification-content { position: absolute; top: calc(100% + 8px); right: 0; left: auto; width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 90px); overflow-y: auto; }
     .header-notifications .notification-toolbar { align-items: flex-start; }
     .header-notifications .notification-actions { flex-wrap: wrap; }
     .brand-mark { width: 35px; height: 35px; }
