@@ -1,7 +1,8 @@
 {% extends "base.html" %}
 {% block title %}Зоны доставки · TRAVA{% endblock %}
 {% block content %}
-<div class="page-heading"><div><p class="eyebrow">Маршрутизация</p><h1>Зоны доставки</h1><p class="page-subtitle">Распределяйте адреса между курьерами, чтобы назначения занимали меньше времени.</p></div><a class="button" href="{{ url_for('zones_map_page') }}">＋ Открыть карту</a></div>
+<h1 class="sr-only">Зоны доставки</h1>
+<div class="page-actions"><a class="button" href="{{ url_for('zones_map_page') }}">＋ Открыть карту</a></div>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% for zone in zones %}
 <section class="zone-card">

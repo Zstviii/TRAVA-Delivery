@@ -55,6 +55,7 @@ button { cursor: pointer; }
 .account-copy strong { font-size: 13px; }
 .page-shell { width: min(1220px, calc(100% - 48px)); margin: 28px auto 72px; }
 .page-shell-auth { display: grid; min-height: calc(100vh - 120px); place-items: center; }
+.page-actions { display: flex; justify-content: flex-end; margin-bottom: 17px; }
 h1, h2, h3 { margin-top: 0; color: var(--ink); font-family: Manrope, "DM Sans", sans-serif; }
 h1 { margin-bottom: 7px; font-size: clamp(26px, 3vw, 34px); font-weight: 800; letter-spacing: -.045em; }
 h2 { margin-bottom: 17px; font-size: 19px; letter-spacing: -.025em; }
@@ -242,6 +243,7 @@ td .button { white-space: nowrap; }
     .page-shell { width: calc(100% - 24px); margin-top: 17px; }
     .page-heading { align-items: flex-start; flex-direction: column; margin-bottom: 16px; }
     .page-heading > .button { width: 100%; }
+    .page-actions > .button { width: 100%; }
     .dashboard-tools { align-items: stretch; flex-direction: column; padding: 13px; }
     .date-filter { align-items: flex-end; }
     .date-filter label { flex: 1; min-width: 0; }
