@@ -26,10 +26,19 @@
     </nav>
     <details id="header-notifications" class="header-notifications notifications-panel" {% if unread_notification_count %}data-unread="true"{% endif %}>
         <summary>
-            <span class="notification-icon" aria-hidden="true">✳</span>
+            <span class="notification-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" />
+                    <path d="M10 21h4" />
+                </svg>
+            </span>
             <span class="header-notification-label">Уведомления</span>
             <span class="notification-count" id="notification-count" aria-live="polite">{{ unread_notification_count }}</span>
-            <span class="notification-chevron" aria-hidden="true">⌄</span>
+            <span class="notification-chevron" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m4 6 4 4 4-4" />
+                </svg>
+            </span>
         </summary>
         <div class="notification-content">
             <div class="notification-toolbar">

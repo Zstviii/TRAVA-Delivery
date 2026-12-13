@@ -1,11 +1,7 @@
 {% extends "base.html" %}
 {% block title %}Заказы · ТРАВА{% endblock %}
 {% block content %}
-<div class="page-heading">
-    <div><p class="eyebrow">Рабочий день</p><h1>Заказы</h1><p class="page-subtitle">План доставки на {{ selected_date }}</p></div>
-    {% if not is_courier %}<a class="button" href="#new-order">＋ Новый заказ</a>{% endif %}
-    {% if is_courier and current_user.courier_id %}<a class="button button-secondary" href="{{ url_for('courier_history_page', courier_id=current_user.courier_id) }}">История заказов</a>{% endif %}
-</div>
+<h1 class="sr-only">Заказы</h1>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
 {% if notice == "order-created" %}<p class="notice">Заказ создан и добавлен в план доставки.</p>{% endif %}
 {% if notice == "assignment-updated" %}<p class="notice">Назначение курьера обновлено.</p>{% endif %}
@@ -55,7 +51,14 @@
 {% endif %}
 
 <section>
-    <div class="section-heading"><div><h2>План доставки</h2><p class="muted">{{ orders|length }} заказ{{ 'ов' if orders|length not in [1] else '' }} на выбранную дату</p></div>{% if current_user.role == "admin" %}<a class="button button-secondary button-small" href="{{ url_for('zones_page') }}">Настроить зоны</a>{% endif %}</div>
+    <div class="section-heading">
+        <div><h2>План доставки</h2><p class="muted">{{ orders|length }} заказ{{ 'ов' if orders|length not in [1] else '' }} на выбранную дату</p></div>
+        {% if current_user.role == "admin" %}
+        <a class="button button-secondary button-small" href="{{ url_for('zones_page') }}">Настроить зоны</a>
+        {% elif is_courier and current_user.courier_id %}
+        <a class="button button-secondary button-small" href="{{ url_for('courier_history_page', courier_id=current_user.courier_id) }}">История заказов</a>
+        {% endif %}
+    </div>
     <div class="order-grid">
     {% for order in orders %}
         {% set status_class = 'status-done' if order.status in ['Доставлен', 'Доставлено'] else ('status-moving' if order.status == 'Доставляется' else ('status-active' if order.status == 'Взят курьером' else '')) %}
