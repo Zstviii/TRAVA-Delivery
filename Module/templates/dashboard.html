@@ -9,9 +9,9 @@
 {% if notice == "order-deleted" %}<p class="notice">Заказ удалён.</p>{% endif %}
 
 <div class="metrics" aria-label="Сводка заказов">
-    <div class="metric"><span class="metric-icon" aria-hidden="true">▤</span><span class="metric-copy"><strong>{{ order_counts.total }}</strong><small>{{ "доставок курьера" if is_courier else "всего заказов" }}</small></span></div>
-    <div class="metric"><span class="metric-icon" aria-hidden="true">✓</span><span class="metric-copy"><strong>{{ order_counts.delivered }}</strong><small>доставлено</small></span></div>
-    <div class="metric"><span class="metric-icon" aria-hidden="true">◷</span><span class="metric-copy"><strong>{{ order_counts.total - order_counts.delivered }}</strong><small>ещё в работе</small></span></div>
+    <div class="metric"><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2" /><path d="M9 4V3h6v1M9 9h6M9 13h6M9 17h3" /></svg></span><span class="metric-copy"><strong>{{ order_counts.total }}</strong><small>{{ "доставок курьера" if is_courier else "всего заказов" }}</small></span></div>
+    <div class="metric"><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="m8 12 2.5 2.5L16.5 8" /></svg></span><span class="metric-copy"><strong>{{ order_counts.delivered }}</strong><small>доставлено</small></span></div>
+    <div class="metric"><span class="metric-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg></span><span class="metric-copy"><strong>{{ order_counts.total - order_counts.delivered }}</strong><small>ещё в работе</small></span></div>
 </div>
 
 <section class="dashboard-tools">

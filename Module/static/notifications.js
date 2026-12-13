@@ -143,6 +143,54 @@ if (notificationList && notificationCount) {
     if (notificationStatus) notificationStatus.textContent = message;
   }
 
+  const isAppleMobile =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const isStandaloneApp =
+    navigator.standalone === true ||
+    window.matchMedia("(display-mode: standalone)").matches;
+
+  function showAndroidPushInstructions(browserSupported) {
+    if (!browserSupported) {
+      enableBrowserNotifications.textContent = "Откройте сайт в Chrome";
+      setNotificationStatus(
+        "Этот браузер не поддерживает push. Откройте сайт в Chrome (не во встроенном окне приложения), нажмите «Включить уведомления» и разрешите их. Если доступ уже запрещён: Chrome → ⋮ → Настройки → Настройки сайта → Уведомления → zstvi.ru → Разрешить."
+      );
+      return;
+    }
+    enableBrowserNotifications.textContent = "Включить уведомления";
+    setNotificationStatus(
+      "На Android нажмите «Включить уведомления» и разрешите их в браузере. Если доступ уже запрещён: Chrome → ⋮ → Настройки → Настройки сайта → Уведомления → zstvi.ru → Разрешить."
+    );
+  }
+
+  function showPushUnavailable() {
+    if (isAppleMobile && !isStandaloneApp) {
+      enableBrowserNotifications.textContent = "Как включить на iPhone";
+      setNotificationStatus(
+        "На iPhone и iPad push работает только в веб-приложении, добавленном на экран «Домой» (iOS/iPadOS 16.4+). В Safari нажмите «Поделиться» → «На экран Домой», затем откройте приложение с экрана «Домой»."
+      );
+      return;
+    }
+    if (isAppleMobile) {
+      enableBrowserNotifications.textContent = "Push недоступен";
+      setNotificationStatus(
+        "Для push на iPhone и iPad требуется iOS/iPadOS 16.4+ и запуск приложения с экрана «Домой»."
+      );
+      return;
+    }
+    if (isAndroid) {
+      showAndroidPushInstructions(false);
+      return;
+    }
+    enableBrowserNotifications.textContent =
+      "Push не поддерживается браузером";
+    setNotificationStatus(
+      "Внутренние уведомления доступны, пока сайт открыт."
+    );
+  }
+
   function base64UrlToBytes(value) {
     const padded = value + "=".repeat((4 - (value.length % 4)) % 4);
     const decoded = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
@@ -160,12 +208,12 @@ if (notificationList && notificationCount) {
   }
 
   async function updatePushControls() {
+    if (isAppleMobile && !isStandaloneApp) {
+      showPushUnavailable();
+      return;
+    }
     if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
-      enableBrowserNotifications.textContent =
-        "Push не поддерживается браузером";
-      setNotificationStatus(
-        "Внутренние уведомления доступны, пока сайт открыт."
-      );
+      showPushUnavailable();
       return;
     }
     try {
@@ -176,6 +224,8 @@ if (notificationList && notificationCount) {
         enableBrowserNotifications.textContent =
           "Обновить подписку на этом устройстве";
         setNotificationStatus("Фоновые уведомления включены на этом устройстве.");
+      } else if (isAndroid) {
+        showAndroidPushInstructions(true);
       }
     } catch (error) {
       setNotificationStatus(error.message);
@@ -183,15 +233,22 @@ if (notificationList && notificationCount) {
   }
 
   enableBrowserNotifications?.addEventListener("click", async () => {
+    if (isAppleMobile && !isStandaloneApp) {
+      showPushUnavailable();
+      return;
+    }
     if (!("Notification" in window)) {
-      enableBrowserNotifications.textContent =
-        "Уведомления не поддерживаются браузером";
+      showPushUnavailable();
       return;
     }
     try {
       const permission = await Notification.requestPermission();
       if (permission !== "granted") {
-        setNotificationStatus("Разрешение на уведомления не предоставлено.");
+        if (isAndroid) {
+          showAndroidPushInstructions(true);
+        } else {
+          setNotificationStatus("Разрешение на уведомления не предоставлено.");
+        }
         return;
       }
       const config = await getPushConfig();
@@ -205,10 +262,7 @@ if (notificationList && notificationCount) {
         return;
       }
       if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
-        setNotificationStatus(
-          "Для фоновых уведомлений откройте установленное web-приложение " +
-            "в поддерживаемом браузере."
-        );
+        showPushUnavailable();
         return;
       }
 
