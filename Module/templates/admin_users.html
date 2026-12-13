@@ -7,13 +7,13 @@
     <div class="section-heading"><h2>Учётные записи</h2><p class="muted">Регистрация доступна только администратору.</p></div>
     <div class="table-wrap">
     <table>
-        <thead><tr><th>Логин</th><th>Роль</th><th>Связанный курьер</th><th>Статус</th><th></th></tr></thead>
+        <thead><tr><th>Имя</th><th>Логин</th><th>Роль</th><th>Статус</th><th></th></tr></thead>
         <tbody>
         {% for user in users %}
             <tr>
+                <td>{{ user.display_name or "—" }}</td>
                 <td>{{ user.username }}</td>
                 <td>{{ role_labels[user.role] }}</td>
-                <td>{{ user.courier_name or "—" }}</td>
                 <td>{{ "Активен" if user.is_active else "Отключён" }}</td>
                 <td>
                     {% if user.id != current_user.id %}
@@ -33,37 +33,19 @@
     </div>
 </section>
 <section>
-    <div class="section-heading"><h2>Профили курьеров</h2></div>
-    <p class="muted">Сначала добавьте профиль выше. При создании веб-аккаунта с ролью «Курьер» выберите связанный профиль.</p>
-    <form class="grid" method="post" action="{{ url_for('admin_create_courier') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <label>Имя курьера
-            <input name="name" required maxlength="200">
-        </label>
-        <label>Телефон
-            <input name="phone" required maxlength="64">
-        </label>
-        <div><button type="submit">Добавить курьера</button></div>
-    </form>
+    <div class="section-heading"><h2>История курьеров</h2><p class="muted">Доставленные заказы и выплата за выбранную дату.</p></div>
     <div class="table-wrap"><table>
-        <thead><tr><th>Имя</th><th>Телефон</th><th>Статус</th><th>История</th><th></th></tr></thead>
+        <thead><tr><th>Курьер</th><th>Телефон</th><th>Статус</th><th></th></tr></thead>
         <tbody>
         {% for courier in all_couriers %}
             <tr>
                 <td>{{ courier.name }}</td>
                 <td>{{ courier.phone }}</td>
                 <td>{{ "Активен" if courier.is_active else "В архиве" }}</td>
-                <td><a href="{{ url_for('courier_history_page', courier_id=courier.id) }}">Открыть</a></td>
-                <td>
-                    <form method="post" action="{{ url_for('admin_set_courier_active', courier_id=courier.id) }}">
-                        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                        <input type="hidden" name="is_active" value="{{ 'false' if courier.is_active else 'true' }}">
-                        <button class="secondary" type="submit">{{ "В архив" if courier.is_active else "Восстановить" }}</button>
-                    </form>
-                </td>
+                <td><a class="button button-secondary button-small" href="{{ url_for('courier_history_page', courier_id=courier.id) }}">Открыть историю</a></td>
             </tr>
         {% else %}
-            <tr><td colspan="5">Профилей курьеров пока нет.</td></tr>
+            <tr><td colspan="4" class="muted">Курьеров пока нет.</td></tr>
         {% endfor %}
         </tbody>
     </table></div>
@@ -72,6 +54,9 @@
     <div class="section-heading"><h2>Новый сотрудник</h2></div>
     <form class="grid" method="post" action="{{ url_for('admin_create_user') }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <label>Имя
+            <input name="display_name" required maxlength="200" autocomplete="name">
+        </label>
         <label>Логин
             <input name="username" required minlength="3" maxlength="32" autocomplete="off">
         </label>
@@ -79,22 +64,31 @@
             <input name="password" type="password" required minlength="12" maxlength="128" autocomplete="new-password">
         </label>
         <label>Роль
-            <select name="role" required>
+            <select id="employee-role" name="role" required>
                 <option value="florist">Флорист</option>
                 <option value="courier">Курьер</option>
                 <option value="admin">Администратор</option>
             </select>
         </label>
-        <label>Связанный профиль курьера
-            <select name="courier_id">
-                <option value="">Не связывать</option>
-                {% for courier in couriers %}
-                <option value="{{ courier.id }}">{{ courier.name }} · {{ courier.phone }}</option>
-                {% endfor %}
-            </select>
+        <label id="courier-phone-field" hidden>Телефон курьера
+            <input id="courier-phone" name="courier_phone" maxlength="64" inputmode="tel" placeholder="+7 900 000-00-00">
         </label>
         <div><button type="submit">Создать профиль</button></div>
     </form>
-    {% if not couriers %}<p class="muted">Добавьте профиль в разделе выше, чтобы создать аккаунт курьера.</p>{% endif %}
 </section>
+<script>
+document.addEventListener("DOMContentLoaded", function () {
+    const role = document.getElementById("employee-role");
+    const phoneField = document.getElementById("courier-phone-field");
+    const phone = document.getElementById("courier-phone");
+    function updateEmployeeRole() {
+        const isCourier = role.value === "courier";
+        phoneField.hidden = !isCourier;
+        phone.required = isCourier;
+        if (!isCourier) phone.value = "";
+    }
+    role.addEventListener("change", updateEmployeeRole);
+    updateEmployeeRole();
+});
+</script>
 {% endblock %}

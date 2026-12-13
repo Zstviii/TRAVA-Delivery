@@ -115,3 +115,31 @@ class PersonalDataCipher:
                 "Не удалось открыть базу: мастер-пароль неверен "
                 "или данные повреждены."
             )
+
+
+class PlaintextDataCipher:
+    """Compatibility cipher for an explicitly unencrypted local deployment.
+
+    It keeps the storage interface stable while making the security choice
+    explicit at database open time. Existing encrypted databases still require
+    ``PersonalDataCipher`` and can never be silently opened in this mode.
+    """
+
+    @staticmethod
+    def encrypt(context: str, value: object) -> str | None:
+        del context
+        return None if value is None else str(value)
+
+    @staticmethod
+    def decrypt(context: str, value: object) -> str | None:
+        del context
+        return None if value is None else str(value)
+
+    @staticmethod
+    def lookup(context: str, value: object) -> str | None:
+        if value is None:
+            return None
+        digest = hashlib.sha256(
+            context.encode("utf-8") + b"\0" + str(value).encode("utf-8")
+        ).hexdigest()
+        return f"plain:v1:{digest}"

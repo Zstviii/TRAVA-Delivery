@@ -7,6 +7,7 @@ const disablePushNotifications = document.getElementById(
   "disable-push-notifications"
 );
 const notificationStatus = document.getElementById("notification-status");
+const headerNotifications = document.getElementById("header-notifications");
 const csrfToken =
   document.querySelector('meta[name="csrf-token"]')?.content ?? "";
 
@@ -20,6 +21,7 @@ if (notificationList && notificationCount) {
 
   function renderNotifications(notifications, unreadCount, notifyNew) {
     notificationCount.textContent = String(unreadCount);
+    headerNotifications?.toggleAttribute("data-unread", unreadCount > 0);
     notificationList.replaceChildren();
     if (!notifications.length) {
       const empty = document.createElement("li");
@@ -95,6 +97,26 @@ if (notificationList && notificationCount) {
       notifyNew
     );
   }
+
+  notificationList.addEventListener("submit", async (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const item = form.closest("[data-notification-id]");
+    if (!item) return;
+    event.preventDefault();
+    const response = await fetch(
+      `/api/notifications/${item.dataset.notificationId}/read`,
+      {
+        method: "PATCH",
+        headers: { "X-CSRF-Token": csrfToken },
+      }
+    );
+    if (!response.ok) {
+      setNotificationStatus("Не удалось отметить уведомление прочитанным.");
+      return;
+    }
+    await refreshNotifications(false);
+  });
 
   function setNotificationStatus(message) {
     if (notificationStatus) notificationStatus.textContent = message;

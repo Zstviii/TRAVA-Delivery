@@ -11,9 +11,7 @@ from Module.web_auth import WebAuthStore
 
 
 def build_app():
-    passphrase = os.environ.get("TRAVA_DB_PASSPHRASE", "")
-    if not passphrase:
-        raise RuntimeError("TRAVA_DB_PASSPHRASE must be set in the service environment.")
+    passphrase = os.environ.get("TRAVA_DB_PASSPHRASE") or None
 
     database_setting = os.environ.get("TRAVA_DATABASE_PATH", "").strip()
     if not database_setting:

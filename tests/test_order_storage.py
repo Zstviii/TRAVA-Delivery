@@ -35,6 +35,18 @@ class OrderStoreTests(unittest.TestCase):
         values.update(overrides)
         return self.store.create_order(**values)
 
+    def test_new_store_can_run_without_database_passphrase(self):
+        plaintext_path = Path(self.temp_dir.name) / "plaintext.sqlite3"
+        store = OrderStore(plaintext_path)
+        order_id = store.create_order(
+            recipient="Без шифрования",
+            phone="+7 900 000-00-01",
+            street_address="Мира, 1",
+            order_date=date.today(),
+        )
+        self.assertEqual(store.get_order(order_id)["recipient"], "Без шифрования")
+        self.assertFalse(OrderStore.has_encryption_metadata(plaintext_path))
+
     def test_orders_are_saved_and_assigned_sequential_numbers(self):
         first_id = self.create_order()
         second_id = self.create_order(
@@ -88,6 +100,38 @@ class OrderStoreTests(unittest.TestCase):
         self.assertIsNotNone(delivered["order"]["delivered_at"])
         self.assertEqual(
             self.store.list_orders_for_courier(first_courier_id, date.today()), []
+        )
+
+    def test_unpaid_courier_history_groups_past_deliveries_and_missing_amounts(self):
+        courier_id = self.store.add_courier(
+            "Курьер", "+7 911 111-11-11"
+        )
+        previous_day = date.today() - timedelta(days=1)
+        first_order = self.create_order(order_date=previous_day)
+        second_order = self.create_order(order_date=previous_day)
+        self.store.assign_courier(first_order, "+7 911 111-11-11")
+        self.store.assign_courier(second_order, "+7 911 111-11-11")
+        for order_id in (first_order, second_order):
+            self.store.set_order_status_for_courier(
+                order_id, courier_id, "Доставляется"
+            )
+            self.store.set_order_status_for_courier(
+                order_id, courier_id, "Доставлен"
+            )
+        self.store.save_courier_delivery_amounts(
+            courier_id, previous_day, {first_order: 125_50}
+        )
+
+        history = self.store.list_courier_unpaid_history(courier_id, date.today())
+
+        self.assertEqual(
+            history,
+            [{
+                "order_date": previous_day.isoformat(),
+                "unpaid_orders": 2,
+                "missing_amounts": 1,
+                "unpaid_total": 12_550,
+            }],
         )
 
     def test_delete_order_removes_existing_order_and_rejects_missing_id(self):

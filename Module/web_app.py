@@ -514,7 +514,16 @@ def create_app(
         for order in orders:
             order["navigation_links"] = build_navigation_links(order)
         zones = order_store.list_delivery_zones()
-        order_counts = order_store.get_order_counts(selected_date)
+        if is_courier:
+            delivered_orders = order_store.list_courier_delivery_history(
+                int(user["courier_id"]), selected_date
+            )
+            order_counts = {
+                "total": len(delivered_orders),
+                "delivered": len(delivered_orders),
+            }
+        else:
+            order_counts = order_store.get_order_counts(selected_date)
         return (
             render_template(
                 "dashboard.html",
@@ -1157,20 +1166,28 @@ def create_app(
         csrf_error = require_csrf()
         if csrf_error is not None:
             return csrf_error
+        courier_id = None
         try:
             body = _read_object_json()
-            courier_id = body.get("courier_id")
-            if courier_id is not None and (
-                isinstance(courier_id, bool) or not isinstance(courier_id, int)
-            ):
-                raise ValueError("Некорректный идентификатор курьера.")
+            role = body.get("role")
+            display_name = _text_field(body, "display_name", required=True, maximum=200)
+            courier_id = None
+            if role == "courier":
+                phone = _text_field(body, "phone", required=True, maximum=64)
+                courier_id = order_store.add_courier(display_name, phone)
             user = auth_store.create_user(
                 body.get("username"),
                 body.get("password"),
-                body.get("role"),
+                role,
                 courier_id,
+                display_name,
             )
         except (ValueError, LookupError) as error:
+            if courier_id is not None:
+                try:
+                    order_store.delete_courier(courier_id)
+                except (ValueError, LookupError):
+                    pass
             return jsonify(error=str(error)), 400
         except HTTPException as error:
             return _error(error.description, error.code)
@@ -1297,6 +1314,7 @@ def create_app(
         delivery_date: date,
         error: str | None = None,
         status: int = 200,
+        notice: str = "",
     ):
         courier = next(
             (
@@ -1315,26 +1333,67 @@ def create_app(
             order["delivery_fee_display"] = _format_payment_amount(
                 order["delivery_fee_kopecks"]
             )
+        total_amount = sum(
+            int(order["delivery_fee_kopecks"])
+            for order in orders
+            if order["delivery_fee_kopecks"] is not None
+        )
+        unpaid_amount = sum(
+            int(order["delivery_fee_kopecks"])
+            for order in orders
+            if not order["is_paid"] and order["delivery_fee_kopecks"] is not None
+        )
+        missing_amount_count = sum(
+            order["delivery_fee_kopecks"] is None for order in orders
+        )
+        overdue_unpaid = (
+            order_store.list_courier_unpaid_history(courier_id, delivery_date)
+            if g.current_user["role"] == "admin"
+            else []
+        )
         return (
             render_template(
                 "courier_history.html",
                 courier=courier,
                 delivery_date=delivery_date.isoformat(),
                 orders=orders,
+                can_manage_history=g.current_user["role"] == "admin",
+                total_amount_display=_format_payment_amount(total_amount),
+                unpaid_amount_display=_format_payment_amount(unpaid_amount),
+                missing_amount_count=missing_amount_count,
+                overdue_unpaid=[
+                    {
+                        **item,
+                        "unpaid_total_display": _format_payment_amount(
+                            item["unpaid_total"]
+                        ),
+                    }
+                    for item in overdue_unpaid
+                ],
+                notice=notice,
                 error=error,
             ),
             status,
         )
 
     @app.get("/couriers/<int:courier_id>/history")
-    @roles_required("admin")
+    @roles_required("admin", "courier")
     def courier_history_page(courier_id: int):
+        if (
+            g.current_user["role"] == "courier"
+            and g.current_user["courier_id"] != courier_id
+        ):
+            return _error("Недостаточно прав.", 403)
         raw_date = request.args.get("date", date.today().isoformat())
         try:
             delivery_date = date.fromisoformat(raw_date)
         except ValueError:
             return _error("Некорректная дата.", 400)
-        return courier_history_response(courier_id, delivery_date)
+        return courier_history_response(
+            courier_id,
+            delivery_date,
+            notice=request.args.get("notice", ""),
+        )
 
     @app.post("/couriers/<int:courier_id>/history/amounts")
     @roles_required("admin")
@@ -1389,6 +1448,22 @@ def create_app(
                 order_id, courier_id, raw_paid == "true"
             )
         except (ValueError, LookupError) as error:
+            if str(error) == "Сначала укажите и сохраните сумму за заказ.":
+                raw_date = request.form.get(
+                    "delivery_date", date.today().isoformat()
+                )
+                try:
+                    delivery_date = date.fromisoformat(raw_date)
+                except ValueError:
+                    return _error("Некорректная дата.", 400)
+                return redirect(
+                    url_for(
+                        "courier_history_page",
+                        courier_id=courier_id,
+                        date=delivery_date.isoformat(),
+                        notice="amount-required",
+                    )
+                )
             return _error(str(error), 400)
         raw_date = request.form.get("delivery_date", date.today().isoformat())
         try:
@@ -1560,16 +1635,31 @@ def create_app(
         csrf_error = require_csrf()
         if csrf_error is not None:
             return csrf_error
-        raw_courier_id = request.form.get("courier_id", "").strip()
+        courier_id = None
         try:
-            courier_id = int(raw_courier_id) if raw_courier_id else None
+            role = request.form.get("role")
+            display_name = request.form.get("display_name", "").strip()
+            if not display_name or len(display_name) > 200:
+                raise ValueError("Укажите имя сотрудника.")
+            courier_id = None
+            if role == "courier":
+                phone = request.form.get("courier_phone", "").strip()
+                if not phone:
+                    raise ValueError("Для курьера укажите номер телефона.")
+                courier_id = order_store.add_courier(display_name, phone)
             auth_store.create_user(
                 request.form.get("username"),
                 request.form.get("password"),
-                request.form.get("role"),
+                role,
                 courier_id,
+                display_name,
             )
         except (ValueError, LookupError) as error:
+            if courier_id is not None:
+                try:
+                    order_store.delete_courier(courier_id)
+                except (ValueError, LookupError):
+                    pass
             return admin_users_page(str(error), 400)
         return redirect(url_for("admin_users"))
 
@@ -1596,18 +1686,11 @@ def create_app(
     return app
 
 
-def _read_database_passphrase(database_path: Path) -> str:
+def _read_database_passphrase(database_path: Path) -> str | None:
     env_passphrase = os.environ.get("TRAVA_DB_PASSPHRASE")
     if env_passphrase:
         return env_passphrase
-    passphrase = getpass.getpass("Мастер-пароль локальной базы TRAVA: ")
-    if not passphrase:
-        raise ValueError("Мастер-пароль не может быть пустым.")
-    if not OrderStore.has_encryption_metadata(database_path):
-        confirmation = getpass.getpass("Повторите мастер-пароль новой базы: ")
-        if passphrase != confirmation:
-            raise ValueError("Мастер-пароли не совпадают.")
-    return passphrase
+    return None
 
 
 def _open_order_store(database_path: Path) -> OrderStore:

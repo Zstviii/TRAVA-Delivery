@@ -9,7 +9,7 @@ Group=trava
 WorkingDirectory=/opt/trava/current
 EnvironmentFile=/etc/trava/trava.env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/trava/current/.venv/bin/gunicorn --workers 2 --bind 127.0.0.1:5050 --timeout 60 --access-logfile /dev/null --error-logfile - Module.wsgi:app
+ExecStart=/opt/trava/current/.venv/bin/python -m gunicorn --workers 2 --bind 127.0.0.1:5050 --timeout 60 --access-logfile /dev/null --error-logfile - Module.wsgi:app
 Restart=on-failure
 RestartSec=3
 UMask=0077

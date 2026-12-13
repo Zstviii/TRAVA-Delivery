@@ -63,6 +63,7 @@ class WebAuthStore:
                 CREATE TABLE IF NOT EXISTS web_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    display_name TEXT NOT NULL DEFAULT '',
                     password_hash TEXT NOT NULL,
                     role TEXT NOT NULL
                         CHECK (role IN ('admin', 'florist', 'courier')),
@@ -128,6 +129,14 @@ class WebAuthStore:
                     ON web_push_subscriptions(user_id);
                 """
             )
+            web_user_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(web_users)")
+            }
+            if "display_name" not in web_user_columns:
+                connection.execute(
+                    "ALTER TABLE web_users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"
+                )
 
     @staticmethod
     def normalize_username(username: object) -> str:
@@ -153,16 +162,17 @@ class WebAuthStore:
         password_hash: str,
         role: str,
         courier_id: int | None,
+        display_name: str = "",
     ) -> int:
         now = datetime.now(UTC).isoformat()
         try:
             cursor = connection.execute(
                 """
                 INSERT INTO web_users (
-                    username, password_hash, role, courier_id, created_at
-                ) VALUES (?, ?, ?, ?, ?)
+                    username, display_name, password_hash, role, courier_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                (username, password_hash, role, courier_id, now),
+                (username, display_name, password_hash, role, courier_id, now),
             )
         except sqlite3.IntegrityError as error:
             raise ValueError(
@@ -190,11 +200,20 @@ class WebAuthStore:
         password: object,
         role: object,
         courier_id: object = None,
+        display_name: object = None,
     ) -> dict[str, object]:
         normalized = self.normalize_username(username)
         password = self.validate_password(password)
         if not isinstance(role, str) or role not in ROLES:
             raise ValueError("Выберите допустимую роль.")
+        if display_name is None:
+            normalized_display_name = ""
+        elif not isinstance(display_name, str):
+            raise ValueError("Укажите имя сотрудника.")
+        else:
+            normalized_display_name = display_name.strip()
+            if len(normalized_display_name) > 200:
+                raise ValueError("Имя сотрудника не должно превышать 200 символов.")
 
         normalized_courier_id: int | None = None
         if role == "courier":
@@ -226,6 +245,7 @@ class WebAuthStore:
                 password_hash,
                 str(role),
                 normalized_courier_id,
+                normalized_display_name,
             )
         return self.get_user(user_id)
 
@@ -233,7 +253,7 @@ class WebAuthStore:
         with self._connection() as connection:
             row = connection.execute(
                 """
-                SELECT id, username, role, courier_id, is_active, created_at,
+                SELECT id, username, display_name, role, courier_id, is_active, created_at,
                        last_login_at
                 FROM web_users WHERE id = ?
                 """,
@@ -247,7 +267,7 @@ class WebAuthStore:
         with self._connection() as connection:
             rows = connection.execute(
                 """
-                SELECT id, username, role, courier_id, is_active, created_at,
+                SELECT id, username, display_name, role, courier_id, is_active, created_at,
                        last_login_at
                 FROM web_users ORDER BY username COLLATE NOCASE, id
                 """
@@ -333,8 +353,8 @@ class WebAuthStore:
         with self._connection() as connection:
             row = connection.execute(
                 """
-                SELECT id, username, password_hash, role, courier_id, is_active,
-                       failed_attempts, locked_until
+                SELECT id, username, display_name, password_hash, role,
+                       courier_id, is_active, failed_attempts, locked_until
                 FROM web_users WHERE username = ?
                 """,
                 (normalized,),
@@ -386,6 +406,7 @@ class WebAuthStore:
         safe_user = {
             "id": int(row["id"]),
             "username": row["username"],
+            "display_name": row["display_name"],
             "role": row["role"],
             "courier_id": row["courier_id"],
         }
@@ -441,7 +462,8 @@ class WebAuthStore:
             row = connection.execute(
                 """
                 SELECT s.token_hash, s.csrf_hash, s.expires_at,
-                       u.id, u.username, u.role, u.courier_id, u.is_active
+                       u.id, u.username, u.display_name, u.role,
+                       u.courier_id, u.is_active
                 FROM web_sessions AS s
                 JOIN web_users AS u ON u.id = s.user_id
                 WHERE s.token_hash = ?
@@ -464,6 +486,7 @@ class WebAuthStore:
             "user": {
                 "id": int(row["id"]),
                 "username": row["username"],
+                "display_name": row["display_name"],
                 "role": row["role"],
                 "courier_id": row["courier_id"],
             },

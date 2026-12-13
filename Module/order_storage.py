@@ -11,13 +11,14 @@ from Module.data_protection import (
     ENCRYPTED_VALUE_PREFIX,
     DataProtectionError,
     PersonalDataCipher,
+    PlaintextDataCipher,
 )
 from Module.zone_geometry import point_in_polygon, validate_polygon
 
 DATABASE_PATH = Path(
     os.environ.get(
         "TRAVA_DATABASE_PATH",
-        Path(__file__).resolve().parent.parent / "data" / "trava_web.sqlite3",
+        Path(__file__).resolve().parent / "data" / "orders.sqlite3",
     )
 ).expanduser()
 
@@ -27,21 +28,33 @@ class OrderStore:
         self,
         database_path: str | Path = DATABASE_PATH,
         *,
-        passphrase: str,
+        passphrase: str | None = None,
     ):
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         encryption_record = self._read_encryption_record()
-        self._needs_data_migration = encryption_record is None
-        salt = (
-            encryption_record[0]
-            if encryption_record is not None
-            else PersonalDataCipher.new_salt()
-        )
-        self.data_cipher_salt = salt
-        self.data_cipher = PersonalDataCipher(passphrase, salt)
         if encryption_record is not None:
+            if not passphrase:
+                raise DataProtectionError(
+                    "Эта база зашифрована. Откройте её с исходным "
+                    "passphrase или используйте новую пустую базу."
+                )
+            self._needs_data_migration = False
+            self.data_cipher_salt = encryption_record[0]
+            self.data_cipher = PersonalDataCipher(
+                passphrase, self.data_cipher_salt
+            )
             self.data_cipher.verify(encryption_record[1])
+        elif passphrase:
+            self._needs_data_migration = True
+            self.data_cipher_salt = PersonalDataCipher.new_salt()
+            self.data_cipher = PersonalDataCipher(
+                passphrase, self.data_cipher_salt
+            )
+        else:
+            self._needs_data_migration = False
+            self.data_cipher_salt = None
+            self.data_cipher = PlaintextDataCipher()
         self._initialize()
 
     @staticmethod
@@ -52,13 +65,16 @@ class OrderStore:
         if not path.exists() or path.stat().st_size == 0:
             return False
         with closing(sqlite3.connect(path)) as connection:
-            table = connection.execute(
+            record = connection.execute(
                 """
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'personal_data_protection'
+                SELECT 1
+                FROM personal_data_protection
+                WHERE id = 1
                 """
-            ).fetchone()
-        return table is not None
+            ).fetchone() if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_data_protection'"
+            ).fetchone() else None
+        return record is not None
 
     def _read_encryption_record(self) -> tuple[bytes, str] | None:
         if not self.database_path.exists() or self.database_path.stat().st_size == 0:
@@ -79,7 +95,9 @@ class OrderStore:
                 WHERE id = 1
                 """
             ).fetchone()
-        if record is None or not isinstance(record[0], bytes):
+        if record is None:
+            return None
+        if not isinstance(record[0], bytes):
             raise DataProtectionError(
                 "Не найдены параметры шифрования базы. "
                 "Не удаляйте файлы базы и обратитесь к администратору."
@@ -1591,6 +1609,44 @@ class OrderStore:
                 (courier_id, requested_date),
             ).fetchall()
         return [self._decode_order_row(row) for row in rows]
+
+    def list_courier_unpaid_history(
+        self,
+        courier_id: int,
+        before_date: date | str,
+    ) -> list[dict[str, int | str]]:
+        requested_date = (
+            before_date.isoformat()
+            if isinstance(before_date, date)
+            else before_date
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT order_date,
+                       COUNT(*) AS unpaid_orders,
+                       SUM(CASE WHEN delivery_fee_kopecks IS NULL THEN 1 ELSE 0 END)
+                           AS missing_amounts,
+                       SUM(COALESCE(delivery_fee_kopecks, 0)) AS unpaid_total
+                FROM orders
+                WHERE courier_id = ?
+                  AND status = 'Доставлен'
+                  AND is_paid = 0
+                  AND order_date < ?
+                GROUP BY order_date
+                ORDER BY order_date DESC
+                """,
+                (courier_id, requested_date),
+            ).fetchall()
+        return [
+            {
+                "order_date": str(row["order_date"]),
+                "unpaid_orders": int(row["unpaid_orders"]),
+                "missing_amounts": int(row["missing_amounts"]),
+                "unpaid_total": int(row["unpaid_total"]),
+            }
+            for row in rows
+        ]
 
     def save_courier_delivery_amounts(
         self,

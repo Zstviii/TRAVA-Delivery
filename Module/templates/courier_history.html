@@ -1,21 +1,57 @@
 {% extends "base.html" %}
-{% block title %}История {{ courier.name }} · ТРАВА{% endblock %}
+{% block title %}История {{ courier.name }}{% endblock %}
 {% block content %}
-<div class="page-heading"><div><p class="eyebrow">Команда · выплаты</p><h1>История доставок</h1><p class="page-subtitle">{{ courier.name }} · {{ courier.phone }}</p></div><a class="button button-secondary" href="{{ url_for('admin_users') }}">← К команде</a></div>
+<div class="page-heading"><div><p class="eyebrow">{% if can_manage_history %}Команда · выплаты{% else %}Мои доставки{% endif %}</p><h1>История доставок</h1><p class="page-subtitle">{{ courier.name }} · {{ courier.phone }}</p></div><a class="button button-secondary" href="{{ url_for('admin_users') if can_manage_history else url_for('dashboard') }}">{{ "← К команде" if can_manage_history else "← К заказам" }}</a></div>
 {% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% if notice == "amount-required" %}<div class="history-toast" role="alert"><span>Сначала укажите и сохраните сумму за заказ.</span><button type="button" aria-label="Закрыть уведомление" onclick="this.parentElement.remove()">×</button></div>{% endif %}
+{% if can_manage_history and overdue_unpaid %}
+<section class="payment-warning">
+    <h2>Есть неоплаченные доставки за прошлые дни</h2>
+    <ul>
+        {% for day in overdue_unpaid %}
+        <li><strong>{{ day.order_date }}</strong> · {{ day.unpaid_orders }} заказ(а) · к выплате {{ day.unpaid_total_display }} ₽{% if day.missing_amounts %} · не указана сумма для {{ day.missing_amounts }} заказ(а){% endif %}</li>
+        {% endfor %}
+    </ul>
+</section>
+{% endif %}
 <section class="dashboard-tools">
     <form class="date-filter" method="get" action="{{ url_for('courier_history_page', courier_id=courier.id) }}"><label>Дата доставки<input type="date" name="date" value="{{ delivery_date }}"></label><button class="button button-secondary" type="submit">Показать</button></form>
 </section>
+{% if can_manage_history %}
 <form id="save-amounts" method="post" action="{{ url_for('save_courier_amounts_page', courier_id=courier.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="delivery_date" value="{{ delivery_date }}"></form>
+{% endif %}
 <section>
-    <div class="section-heading"><h2>Доставленный заказ</h2><p class="muted">{{ delivery_date }}</p></div>
+    <div class="section-heading"><h2>Доставленные заказы</h2><p class="muted">{{ delivery_date }}</p></div>
+    {% if can_manage_history %}
+    <div class="history-total">
+        <span>Начислено за день <strong>{{ total_amount_display or "0,00" }} ₽</strong>{% if missing_amount_count %}<small> · Не указана сумма для {{ missing_amount_count }} заказ(а)</small>{% endif %}</span>
+        <span>Осталось выплатить <strong>{{ unpaid_amount_display or "0,00" }} ₽</strong></span>
+    </div>
+    {% endif %}
     <div class="table-wrap"><table>
-        <thead><tr><th>Заказ</th><th>Получатель</th><th>Адрес</th><th>Время</th><th>Оплата, ₽</th><th>Статус</th></tr></thead>
+        <thead><tr><th>Заказ</th><th>Получатель</th><th>Адрес</th><th>Время</th>{% if can_manage_history %}<th>Оплата, ₽</th><th>Статус</th>{% else %}<th>Выплата</th>{% endif %}</tr></thead>
         <tbody>
-        {% for order in orders %}<tr><td><strong>{{ order.order_no }}</strong></td><td>{{ order.recipient }}</td><td>{{ order.street_address }}</td><td>{{ order.delivery_time or "—" }}</td><td><input form="save-amounts" name="amount_{{ order.id }}" value="{{ order.delivery_fee_display }}" aria-label="Сумма за заказ {{ order.order_no }}" {% if order.is_paid %}readonly{% endif %}></td><td>{% if order.is_paid %}<span class="status-pill status-done">Оплачено</span><form method="post" action="{{ url_for('set_courier_payment_page', courier_id=courier.id, order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="delivery_date" value="{{ delivery_date }}"><input type="hidden" name="is_paid" value="false"><button class="button button-quiet button-small" type="submit">Отменить</button></form>{% else %}<span class="status-pill">Не оплачено</span><form method="post" action="{{ url_for('set_courier_payment_page', courier_id=courier.id, order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="delivery_date" value="{{ delivery_date }}"><input type="hidden" name="is_paid" value="true"><button class="button button-secondary button-small" type="submit">Оплатить</button></form>{% endif %}</td></tr>
-        {% else %}<tr><td colspan="6" class="muted">На выбранную дату доставленных заказов нет.</td></tr>{% endfor %}
+        {% for order in orders %}
+        <tr>
+            <td><strong>{{ order.order_no }}</strong></td><td>{{ order.recipient }}</td><td>{{ order.street_address }}</td><td>{{ order.delivery_time or "—" }}</td>
+            {% if can_manage_history %}
+            <td><input form="save-amounts" name="amount_{{ order.id }}" value="{{ order.delivery_fee_display }}" aria-label="Сумма за заказ {{ order.order_no }}" {% if order.is_paid %}readonly{% endif %}></td>
+            <td>
+                {% if order.is_paid %}
+                <span class="status-pill status-done">Оплачено</span>
+                <form method="post" action="{{ url_for('set_courier_payment_page', courier_id=courier.id, order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="delivery_date" value="{{ delivery_date }}"><input type="hidden" name="is_paid" value="false"><button class="button button-quiet button-small" type="submit">Отменить</button></form>
+                {% else %}
+                <span class="status-pill">Не оплачено</span>
+                <form method="post" action="{{ url_for('set_courier_payment_page', courier_id=courier.id, order_id=order.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="hidden" name="delivery_date" value="{{ delivery_date }}"><input type="hidden" name="is_paid" value="true"><button class="button button-secondary button-small" type="submit">Оплатить</button></form>
+                {% endif %}
+            </td>
+            {% else %}
+            <td>{% if order.delivery_fee_display %}{{ order.delivery_fee_display }} ₽ · {% endif %}{{ "Оплачено" if order.is_paid else "Не оплачено" }}</td>
+            {% endif %}
+        </tr>
+        {% else %}<tr><td colspan="{{ 6 if can_manage_history else 5 }}" class="muted">На выбранную дату доставленных заказов нет.</td></tr>{% endfor %}
         </tbody>
     </table></div>
-    {% if orders %}<div class="form-actions" style="margin-top:15px;"><button class="button" type="submit" form="save-amounts">Сохранить суммы</button></div>{% endif %}
+    {% if can_manage_history and orders %}<div class="form-actions" style="margin-top:15px;"><button class="button" type="submit" form="save-amounts">Сохранить суммы</button></div>{% endif %}
 </section>
 {% endblock %}

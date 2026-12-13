@@ -31,10 +31,9 @@ Do not run this sequence until the existing service inventory, database path,
 and current proxy configuration have been reviewed. If Caddy or another proxy
 already serves the VPS, merge the site block instead of overwriting its config.
 
-Create `/etc/trava/trava.env` with mode `0600`, owned by `root:trava`:
+Create `/etc/trava/trava.env` with mode `0640`, owned by `root:trava`:
 
 ```dotenv
-TRAVA_DB_PASSPHRASE=<long-random-database-passphrase>
 TRAVA_DATABASE_PATH=/var/lib/trava/trava_web.sqlite3
 TRAVA_TRUSTED_HOSTS=zstvi.ru,www.zstvi.ru
 # Optional DaData
@@ -45,11 +44,14 @@ TRAVA_TRUSTED_HOSTS=zstvi.ru,www.zstvi.ru
 # TRAVA_VAPID_SUBJECT=mailto:admin@zstvi.ru
 ```
 
-Do not commit this file or put secrets in the repository. Create the first web
-administrator once, using the same environment and database path:
+The default production database is a new SQLite file without field encryption;
+the web account passwords are still Argon2-hashed. Do not copy an encrypted
+legacy database into this path without first performing an explicit migration.
+Do not commit this file or put optional integration secrets in the repository.
+Create the first web administrator once, using the database path:
 
 ```sh
-sudo -u trava --preserve-env=TRAVA_DB_PASSPHRASE,TRAVA_DATABASE_PATH \
+sudo -u trava env TRAVA_DATABASE_PATH=/var/lib/trava/trava_web.sqlite3 \
   /opt/trava/current/.venv/bin/python -m Module.web_app create-admin \
   --database /var/lib/trava/trava_web.sqlite3
 ```

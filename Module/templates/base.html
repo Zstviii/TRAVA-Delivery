@@ -12,43 +12,28 @@
 </head>
 <body>
 <header class="topbar">
-    <a class="brand" href="{{ url_for('dashboard') if current_user else url_for('login') }}" aria-label="TRAVA — на главную">
-        <span class="brand-mark" aria-hidden="true">т</span>
-        <span class="brand-copy"><strong>ТРАВА</strong><small>цветы · доставка</small></span>
-    </a>
     {% if current_user %}
     <nav class="main-nav" aria-label="Основная навигация">
         <a class="nav-link {% if request.endpoint == 'dashboard' %}active{% endif %}" href="{{ url_for('dashboard') }}">Заказы</a>
         {% if current_user.role == "admin" %}
         <a class="nav-link {% if request.endpoint in ['admin_users', 'courier_history_page'] %}active{% endif %}" href="{{ url_for('admin_users') }}">Команда</a>
         <a class="nav-link {% if request.endpoint in ['zones_page', 'zones_map_page'] %}active{% endif %}" href="{{ url_for('zones_page') }}">Зоны</a>
+        {% elif current_user.role == "courier" and current_user.courier_id %}
+        <a class="nav-link {% if request.endpoint == 'courier_history_page' %}active{% endif %}" href="{{ url_for('courier_history_page', courier_id=current_user.courier_id) }}">История</a>
         {% endif %}
     </nav>
-    <div class="account-menu">
-        <span class="account-avatar" aria-hidden="true">{{ current_user.username[:1]|upper }}</span>
-        <span class="account-copy"><strong>{{ current_user.username }}</strong><small>{{ role_labels.get(current_user.role, current_user.role) if role_labels is defined else current_user.role }}</small></span>
-        <form method="post" action="{{ url_for('logout') }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button class="button button-quiet button-small" type="submit">Выйти</button>
-        </form>
-    </div>
-    {% endif %}
-</header>
-<main class="page-shell {% if not current_user %}page-shell-auth{% endif %}">
-    {% if current_user %}
-    <details class="notifications-panel" {% if unread_notification_count %}data-unread="true"{% endif %}>
+    <details id="header-notifications" class="header-notifications notifications-panel" {% if unread_notification_count %}data-unread="true"{% endif %}>
         <summary>
             <span class="notification-icon" aria-hidden="true">✳</span>
-            <span>Уведомления</span>
+            <span class="header-notification-label">Уведомления</span>
             <span class="notification-count" id="notification-count" aria-live="polite">{{ unread_notification_count }}</span>
-            <span class="notification-summary">{{ 'Есть новые' if unread_notification_count else 'Всё просмотрено' }}</span>
             <span class="notification-chevron" aria-hidden="true">⌄</span>
         </summary>
         <div class="notification-content">
             <div class="notification-toolbar">
                 <p class="muted">Назначения и обновления по заказам</p>
                 <div class="notification-actions">
-                    <button id="enable-browser-notifications" class="button button-secondary button-small" type="button">Включить push</button>
+                    <button id="enable-browser-notifications" class="button button-secondary button-small" type="button">Включить уведомления</button>
                     <button id="disable-push-notifications" class="button button-quiet button-small" type="button" hidden>Отключить на устройстве</button>
                 </div>
             </div>
@@ -71,7 +56,17 @@
             </ul>
         </div>
     </details>
+    <div class="account-menu">
+        <span class="account-avatar" aria-hidden="true">{{ current_user.username[:1]|upper }}</span>
+        <span class="account-copy"><strong>{{ current_user.username }}</strong><small>{{ role_labels.get(current_user.role, current_user.role) if role_labels is defined else current_user.role }}</small></span>
+        <form method="post" action="{{ url_for('logout') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button class="button button-quiet button-small" type="submit">Выйти</button>
+        </form>
+    </div>
     {% endif %}
+</header>
+<main class="page-shell {% if not current_user %}page-shell-auth{% endif %}">
     {% block content %}{% endblock %}
 </main>
 {% if current_user %}

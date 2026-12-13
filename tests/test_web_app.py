@@ -485,6 +485,22 @@ class WebAppTests(unittest.TestCase):
         self.assertEqual(history.status_code, 200)
         self.assertIn("Доставленный заказ".encode(), history.data)
 
+        missing_amount = self.client.post(
+            f"/couriers/{courier_id}/history/{order_id}/payment",
+            data={
+                "csrf_token": csrf_token,
+                "delivery_date": date.today().isoformat(),
+                "is_paid": "true",
+            },
+        )
+        self.assertEqual(missing_amount.status_code, 302)
+        self.assertIn("notice=amount-required", missing_amount.location)
+        popup = self.client.get(missing_amount.location)
+        self.assertIn(
+            "Сначала укажите и сохраните сумму за заказ.".encode(),
+            popup.data,
+        )
+
         saved = self.client.post(
             f"/couriers/{courier_id}/history/amounts",
             data={
@@ -509,6 +525,70 @@ class WebAppTests(unittest.TestCase):
         )
         self.assertEqual(paid.status_code, 302)
         self.assertTrue(self.order_store.get_order(order_id)["is_paid"])
+
+    def test_courier_can_view_only_own_read_only_delivery_history(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        other_courier_id = self.order_store.add_courier(
+            "Анна", "+7 922 222-22-22"
+        )
+        order_id = self.create_order("Доставка курьера")
+        self.order_store.assign_courier(order_id, "+7 911 111-11-11")
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставляется"
+        )
+        self.order_store.set_order_status_for_courier(
+            order_id, courier_id, "Доставлен"
+        )
+        self.auth_store.create_user(
+            "courier.history", STAFF_PASSWORD, "courier", courier_id
+        )
+        client = self.app.test_client()
+        self.login(client, "courier.history", STAFF_PASSWORD)
+
+        own_history = client.get(f"/couriers/{courier_id}/history")
+        other_history = client.get(f"/couriers/{other_courier_id}/history")
+        self.assertEqual(own_history.status_code, 200)
+        self.assertIn("Доставка курьера".encode(), own_history.data)
+        self.assertNotIn("Сохранить суммы".encode(), own_history.data)
+        self.assertEqual(other_history.status_code, 403)
+
+    def test_courier_dashboard_metrics_are_limited_to_its_deliveries(self):
+        courier_id = self.order_store.add_courier(
+            "Вера", "+7 911 111-11-11"
+        )
+        other_courier_id = self.order_store.add_courier(
+            "Анна", "+7 922 222-22-22"
+        )
+        delivered_id = self.create_order("Доставка Веры")
+        active_id = self.create_order("Активный заказ Веры")
+        other_id = self.create_order("Доставка Анны")
+        self.order_store.assign_courier(delivered_id, "+7 911 111-11-11")
+        self.order_store.assign_courier(active_id, "+7 911 111-11-11")
+        self.order_store.assign_courier(other_id, "+7 922 222-22-22")
+        for order_id, assigned_courier in (
+            (delivered_id, courier_id),
+            (other_id, other_courier_id),
+        ):
+            self.order_store.set_order_status_for_courier(
+                order_id, assigned_courier, "Доставляется"
+            )
+            self.order_store.set_order_status_for_courier(
+                order_id, assigned_courier, "Доставлен"
+            )
+        self.auth_store.create_user(
+            "courier.metrics", STAFF_PASSWORD, "courier", courier_id
+        )
+        client = self.app.test_client()
+        self.login(client, "courier.metrics", STAFF_PASSWORD)
+
+        dashboard = client.get("/")
+
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn(b"1</strong>", dashboard.data)
+        self.assertIn("История заказов".encode(), dashboard.data)
+        self.assertNotIn("Доставка Анны".encode(), dashboard.data)
 
     def test_browser_login_renders_local_order_dashboard(self):
         login_page = self.client.get("/login")
@@ -540,7 +620,9 @@ class WebAppTests(unittest.TestCase):
 
     def test_web_uses_web_database_by_default(self):
         args = _build_parser().parse_args(["run"])
-        self.assertEqual(WEB_DATABASE_PATH.name, "trava_web.sqlite3")
+        self.assertEqual(WEB_DATABASE_PATH.name, "orders.sqlite3")
+        self.assertEqual(WEB_DATABASE_PATH.parent.name, "data")
+        self.assertEqual(WEB_DATABASE_PATH.parent.parent.name, "Module")
         self.assertEqual(DATABASE_PATH, WEB_DATABASE_PATH)
         self.assertEqual(args.database, WEB_DATABASE_PATH)
 

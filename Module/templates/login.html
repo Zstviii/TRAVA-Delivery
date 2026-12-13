@@ -2,7 +2,6 @@
 {% block title %}Вход · ТРАВА{% endblock %}
 {% block content %}
 <section class="login-card">
-    <div class="login-brand"><span class="brand-mark" aria-hidden="true">т</span><strong class="brand-copy"><span style="font:800 16px Manrope,sans-serif;letter-spacing:.13em;">ТРАВА</span><small>цветы · доставка</small></strong></div>
     <h1>С возвращением</h1>
     <p class="page-subtitle">Войдите, чтобы открыть рабочий день</p>
     {% if error %}<p class="error">{{ error }}</p>{% endif %}
@@ -10,7 +9,7 @@
         <input type="hidden" name="login_csrf_token" value="{{ login_csrf_token }}">
         <label>Имя пользователя<input name="username" autocomplete="username" required autofocus maxlength="64" placeholder="Ваш логин"></label>
         <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="1024" placeholder="Введите пароль"></label>
-        <button class="button" type="submit">Войти в ТРАВУ</button>
+        <button class="button" type="submit">Войти</button>
     </form>
     <p class="muted" style="margin:20px 0 0;text-align:center;font-size:12px;">Если у вас нет доступа, обратитесь к администратору.</p>
 </section>
