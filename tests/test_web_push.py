@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from requests.exceptions import ConnectionError
 
 from Module.web_push import (
     VapidConfig,
@@ -89,7 +90,28 @@ class WebPushTests(unittest.TestCase):
             )
 
         self.assertEqual(webpush.call_args.kwargs["timeout"], 5)
+        self.assertEqual(webpush.call_args.kwargs["headers"], {"Urgency": "high"})
         self.assertEqual(
             webpush.call_args.kwargs["subscription_info"]["endpoint"],
             subscription["endpoint"],
         )
+
+    def test_webpush_retries_once_after_transient_network_failure(self):
+        config = VapidConfig(
+            private_key_path=Path("/not-read-by-mock.pem"),
+            subject="mailto:admin@example.invalid",
+            public_key="public-key",
+        )
+        subscription = validate_push_subscription(_subscription())
+
+        with (
+            patch(
+                "Module.web_push.webpush",
+                side_effect=[ConnectionError("temporary network failure"), None],
+            ) as webpush,
+            patch("Module.web_push.time.sleep") as sleep,
+        ):
+            send_web_push(subscription, {"title": "Test"}, config)
+
+        self.assertEqual(webpush.call_count, 2)
+        sleep.assert_called_once_with(0.25)

@@ -823,6 +823,29 @@ class WebAuthStore:
                 ),
             )
 
+    def has_push_subscription(
+        self,
+        user_id: int,
+        endpoint: object,
+    ) -> bool:
+        normalized_endpoint = validate_push_endpoint(endpoint)
+        if self.data_cipher is None:
+            raise RuntimeError("Защита push-подписок не настроена.")
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM web_push_subscriptions
+                WHERE user_id = ? AND endpoint_lookup = ?
+                """,
+                (
+                    user_id,
+                    self.data_cipher.lookup(
+                        "web_push.endpoint", normalized_endpoint
+                    ),
+                ),
+            ).fetchone()
+        return row is not None
+
     def delete_push_subscription(self, subscription_id: int) -> None:
         with self._connection() as connection:
             connection.execute(

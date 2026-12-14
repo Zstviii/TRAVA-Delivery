@@ -703,6 +703,24 @@ def create_app(
             return _error(error.description, error.code)
         return jsonify(status="unsubscribed")
 
+    @app.post("/api/push/subscriptions/status")
+    @login_required
+    def api_push_subscription_status():
+        csrf_error = require_csrf()
+        if csrf_error is not None:
+            return csrf_error
+        try:
+            body = _read_object_json()
+            registered = auth_store.has_push_subscription(
+                int(g.current_user["id"]),
+                body.get("endpoint"),
+            )
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        except HTTPException as error:
+            return _error(error.description, error.code)
+        return jsonify(registered=registered)
+
     @app.get("/service-worker.js")
     def service_worker():
         response = make_response(app.send_static_file("service-worker.js"))

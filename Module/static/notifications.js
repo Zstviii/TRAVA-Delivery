@@ -143,6 +143,56 @@ if (notificationList && notificationCount) {
     if (notificationStatus) notificationStatus.textContent = message;
   }
 
+  for (const logoutForm of document.querySelectorAll('form[action="/logout"]')) {
+    let submitAfterCleanup = false;
+    logoutForm.addEventListener("submit", async (event) => {
+      if (submitAfterCleanup) return;
+      if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
+        return;
+      }
+      event.preventDefault();
+      const submitter = event.submitter;
+      try {
+        const registration = await navigator.serviceWorker.getRegistration("/");
+        const subscription = await registration?.pushManager.getSubscription();
+        if (subscription) {
+          const response = await fetch("/api/push/subscriptions", {
+            method: "DELETE",
+            headers: {
+              "Content-Type": "application/json",
+              "X-CSRF-Token": csrfToken,
+            },
+            body: JSON.stringify({ endpoint: subscription.endpoint }),
+          });
+          if (!response.ok) {
+            throw new Error("Не удалось отключить push на этом устройстве.");
+          }
+          try {
+            await subscription.unsubscribe();
+          } catch {
+            setNotificationStatus(
+              "Подписка удалена на сервере, но браузер не смог отключить её локально."
+            );
+          }
+        }
+        submitAfterCleanup = true;
+        if (
+          submitter instanceof HTMLButtonElement ||
+          submitter instanceof HTMLInputElement
+        ) {
+          logoutForm.requestSubmit(submitter);
+        } else {
+          logoutForm.requestSubmit();
+        }
+      } catch (error) {
+        setNotificationStatus(
+          `Не удалось отключить push перед выходом: ${error.message} Выход отменён. Попробуйте ещё раз.`
+        );
+        if (headerNotifications) headerNotifications.open = true;
+      }
+    });
+  }
+
   const isAppleMobile =
     /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -207,6 +257,22 @@ if (notificationList && notificationCount) {
     return response.json();
   }
 
+  async function isPushSubscriptionRegistered(subscription) {
+    const response = await fetch("/api/push/subscriptions/status", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": csrfToken,
+      },
+      body: JSON.stringify({ endpoint: subscription.endpoint }),
+    });
+    if (!response.ok) {
+      throw new Error("Не удалось проверить push-подписку этого устройства.");
+    }
+    const result = await response.json();
+    return result.registered === true;
+  }
+
   async function updatePushControls() {
     if (isAppleMobile && !isStandaloneApp) {
       showPushUnavailable();
@@ -220,10 +286,21 @@ if (notificationList && notificationCount) {
       const registration = await navigator.serviceWorker.getRegistration("/");
       const subscription = await registration?.pushManager.getSubscription();
       if (subscription) {
-        disablePushNotifications.hidden = false;
-        enableBrowserNotifications.textContent =
-          "Обновить подписку на этом устройстве";
-        setNotificationStatus("Фоновые уведомления включены на этом устройстве.");
+        if (await isPushSubscriptionRegistered(subscription)) {
+          disablePushNotifications.hidden = false;
+          enableBrowserNotifications.textContent =
+            "Обновить подписку на этом устройстве";
+          setNotificationStatus(
+            "Фоновые уведомления включены на этом устройстве."
+          );
+        } else {
+          disablePushNotifications.hidden = true;
+          enableBrowserNotifications.textContent =
+            "Обновить подписку на этом устройстве";
+          setNotificationStatus(
+            "Подписка этого браузера устарела. Нажмите «Обновить подписку», чтобы подключить устройство заново."
+          );
+        }
       } else if (isAndroid) {
         showAndroidPushInstructions(true);
       }
@@ -270,6 +347,18 @@ if (notificationList && notificationCount) {
         "/service-worker.js"
       );
       let subscription = await registration.pushManager.getSubscription();
+      if (
+        subscription &&
+        !(await isPushSubscriptionRegistered(subscription))
+      ) {
+        const unsubscribed = await subscription.unsubscribe();
+        if (!unsubscribed) {
+          throw new Error(
+            "Не удалось обновить устаревшую подписку. Повторите попытку."
+          );
+        }
+        subscription = null;
+      }
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
           userVisibleOnly: true,

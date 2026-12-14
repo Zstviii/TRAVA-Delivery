@@ -4,16 +4,19 @@ import json
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from pywebpush import webpush
+from pywebpush import WebPushException, webpush
+from requests.exceptions import RequestException
 
 
 _BASE64URL_PATTERN = re.compile(r"[A-Za-z0-9_-]+\Z")
+_RETRYABLE_PUSH_STATUSES = {429, 500, 502, 503, 504}
 _ALLOWED_PUSH_HOSTS = {
     "fcm.googleapis.com",
     "web.push.apple.com",
@@ -148,17 +151,33 @@ def send_web_push(
     payload: dict[str, object],
     config: VapidConfig,
 ) -> None:
-    webpush(
-        subscription_info={
-            "endpoint": subscription["endpoint"],
-            "keys": {
-                "p256dh": subscription["p256dh"],
-                "auth": subscription["auth"],
-            },
-        },
-        data=json.dumps(payload, ensure_ascii=False),
-        vapid_private_key=str(config.private_key_path),
-        vapid_claims={"sub": config.subject},
-        ttl=3600,
-        timeout=5,
-    )
+    for attempt in range(2):
+        try:
+            webpush(
+                subscription_info={
+                    "endpoint": subscription["endpoint"],
+                    "keys": {
+                        "p256dh": subscription["p256dh"],
+                        "auth": subscription["auth"],
+                    },
+                },
+                data=json.dumps(payload, ensure_ascii=False),
+                vapid_private_key=str(config.private_key_path),
+                vapid_claims={"sub": config.subject},
+                headers={"Urgency": "high"},
+                ttl=3600,
+                timeout=5,
+            )
+            return
+        except WebPushException as error:
+            status = (
+                error.response.status_code
+                if error.response is not None
+                else None
+            )
+            if attempt == 1 or status not in _RETRYABLE_PUSH_STATUSES:
+                raise
+        except RequestException:
+            if attempt == 1:
+                raise
+        time.sleep(0.25)

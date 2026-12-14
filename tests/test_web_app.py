@@ -345,6 +345,13 @@ class WebAppTests(unittest.TestCase):
             headers={"X-CSRF-Token": csrf_token},
         )
         self.assertEqual(response.status_code, 201)
+        status = self.client.post(
+            "/api/push/subscriptions/status",
+            json={"endpoint": subscription["endpoint"]},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertEqual(status.status_code, 200)
+        self.assertTrue(status.json["registered"])
         saved = self.auth_store.list_push_subscriptions(self.admin_id)
         self.assertEqual(saved[0]["endpoint"], subscription["endpoint"])
 
@@ -367,6 +374,12 @@ class WebAppTests(unittest.TestCase):
         )
         self.assertEqual(removed.status_code, 200)
         self.assertEqual(self.auth_store.list_push_subscriptions(self.admin_id), [])
+        status = self.client.post(
+            "/api/push/subscriptions/status",
+            json={"endpoint": subscription["endpoint"]},
+            headers={"X-CSRF-Token": csrf_token},
+        )
+        self.assertFalse(status.json["registered"])
 
     def test_push_provider_failure_keeps_order_and_in_app_notification(self):
         courier_id = self.order_store.add_courier(
